@@ -1,5 +1,8 @@
 //! Klien IPP minimal: baca kemampuan printer, buat job, kirim dokumen, pantau, batalkan.
-use crate::lang::{tf, tr};
+use crate::{
+    lang::{tf, tr},
+    winprint,
+};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -25,6 +28,7 @@ pub struct Media {
 }
 
 const CUSTOM: &str = "custom_fitprint_";
+const WINDOWS: &str = "windows_";
 
 impl Media {
     /// Ukuran dari namanya sendiri, supaya kertas tersimpan benar sebelum printer terhubung.
@@ -34,6 +38,10 @@ impl Media {
     }
     pub fn custom(w: f32, h: f32) -> Self {
         Media { key: format!("{CUSTOM}{w}x{h}mm"), w, h }
+    }
+    /// Kertas yang hanya dikenal lewat nama dari driver Windows.
+    pub fn windows(name: &str, w: f32, h: f32) -> Self {
+        Media { key: format!("{WINDOWS}{name}_{w}x{h}mm"), w, h }
     }
     pub fn is_custom(&self) -> bool {
         self.key.starts_with(CUSTOM)
@@ -67,7 +75,7 @@ impl Media {
             "jpn_chou3" => tr("Envelope Chou 3", "Amplop Chou 3"),
             "jpn_chou4" => tr("Envelope Chou 4", "Amplop Chou 4"),
             "custom_fitprint" => tr("Custom size", "Ukuran khusus"),
-            other => return other.to_string(),
+            other => return other.strip_prefix(WINDOWS).unwrap_or(other).to_string(),
         };
         n.to_string()
     }
@@ -294,6 +302,7 @@ fn response(mut r: impl BufRead, max: u64) -> io::Result<Reply> {
 
 #[derive(Clone)]
 pub struct Printer {
+    /// Alamat IP, atau "windows:nama" untuk printer yang terpasang di Windows
     pub host: String,
 }
 
@@ -306,6 +315,11 @@ pub struct Ticket<'a> {
 }
 
 impl Printer {
+    /// Namanya di Windows, kalau dicetak lewat driver Windows.
+    pub fn queue(&self) -> Option<&str> {
+        self.host.strip_prefix(winprint::PREFIX)
+    }
+
     fn uri(&self) -> String {
         format!("ipp://{}/ipp/print", self.host)
     }
@@ -329,6 +343,9 @@ impl Printer {
     const QUICK: Option<Duration> = Some(Duration::from_secs(10));
 
     pub fn caps(&self) -> Res<Caps> {
+        if let Some(q) = self.queue() {
+            return winprint::caps(q);
+        }
         let mut b = head(0x0b, &self.uri());
         attr(&mut b, 0x44, "requested-attributes", b"all");
         b.push(3);
@@ -422,6 +439,9 @@ impl Printer {
     }
 
     fn reasons(&self) -> Option<Vec<String>> {
+        if let Some(q) = self.queue() {
+            return winprint::reasons(q);
+        }
         let mut b = head(0x0b, &self.uri());
         attr(&mut b, 0x44, "requested-attributes", b"printer-state-reasons");
         b.push(3);

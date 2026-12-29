@@ -95,6 +95,8 @@ pub struct App {
     viewer: Sender<View>,
     link: Link,
     found: Vec<(String, String)>,
+    /// Printer yang terpasang di Windows
+    queues: Vec<(String, String)>,
     host: String,
     /// Printer terakhir yang dipakai; kosong = belum pernah
     known: String,
@@ -148,6 +150,11 @@ pub struct App {
     before_copy: Option<(Scale, bool)>,
     /// Layar pindai untuk fotokopi; halamannya terpisah dari pindaian yang akan disimpan
     copy: ScanView,
+}
+
+/// Nama printer kalau alamatnya printer Windows, bukan IP.
+fn queue(host: &str) -> Option<&str> {
+    host.strip_prefix(crate::winprint::PREFIX)
 }
 
 fn config(folder: &str) -> Option<PathBuf> {
@@ -222,6 +229,7 @@ impl App {
         // sampai 0.3.0 aplikasi ini bernama CetakPas; setelan lamanya tetap dibaca
         let saved = ["FitPrint", "CetakPas"].into_iter().find_map(|f| std::fs::read_to_string(config(f)?).ok()).unwrap_or_default();
         let mut a = Self::build(&cc.egui_ctx, &saved);
+        worker::queues(a.out.clone());
         if a.host.is_empty() { a.search() } else { a.connect(a.host.clone(), false) }
         let files: Vec<PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
         if !files.is_empty() {
@@ -250,7 +258,8 @@ impl App {
             rx,
             link: Link::Searching,
             found: vec![],
-            ip: host.clone(),
+            queues: vec![],
+            ip: if queue(&host).is_some() { String::new() } else { host.clone() },
             host,
             known,
             asked: Instant::now(),
@@ -328,6 +337,10 @@ impl App {
 
     fn start_scan(&mut self, replace: Option<usize>) {
         if !self.idle() || !matches!(self.link, Link::Online(_)) {
+            return;
+        }
+        if queue(&self.host).is_some() {
+            self.error = Some(tr("Scanning needs a direct Wi-Fi connection. In the menu, choose Change printer, then Search Wi-Fi.", "Memindai butuh sambungan Wi-Fi langsung. Di menu, pilih Ganti printer, lalu Cari di Wi-Fi.").into());
             return;
         }
         self.error = None;
@@ -428,7 +441,8 @@ impl App {
     }
 
     fn save(&self) {
-        if let Some(p) = config("FitPrint") {
+        // tes tidak boleh menimpa setelan pemakai
+        if let Some(p) = config("FitPrint").filter(|_| !cfg!(test)) {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
             let _ = std::fs::write(p, format!("{}\n{}\n{}\n{}\n{}\n", self.host, self.known, self.media.key, theme_key(self.theme), tr("en", "id")) + &preset::save(&self.presets));
         }
@@ -445,16 +459,17 @@ impl App {
                     match same.or(only).cloned() {
                         Some((_, ip)) => self.connect(ip, true),
                         None if self.found.is_empty() => {
-                            self.link = Link::Offline(("No printer found", "Printer tidak ditemukan"), ("Check that it is on and on the same Wi-Fi as this laptop, then search again", "Pastikan menyala dan satu Wi-Fi dengan laptop, lalu cari lagi"));
+                            self.link = Link::Offline(("No printer found", "Printer tidak ditemukan"), if self.queues.is_empty() { ("Check that it is on and on the same Wi-Fi as this laptop, then search again", "Pastikan menyala dan satu Wi-Fi dengan laptop, lalu cari lagi") } else { ("Check that it is on and on the same Wi-Fi as this laptop, or choose one installed in Windows", "Pastikan menyala dan satu Wi-Fi dengan laptop, atau pilih yang terpasang di Windows") });
                             self.show_ip = true;
                         }
                         None => {
-                            self.link = Link::Offline(("Choose a printer", "Pilih printer"), ("There is more than one on this Wi-Fi", "Ada lebih dari satu di Wi-Fi ini"));
+                            self.link = Link::Offline(("Choose a printer", "Pilih printer"), ("Pick yours from the list", "Pilih printermu dari daftar"));
                             self.show_ip = true;
                         }
                     }
                 }
                 Msg::Found(_) => {}
+                Msg::Queues(q) => self.queues = q,
                 Msg::Printer(host, r) if host == self.host => match r {
                     // IP lama bisa saja sudah dipakai printer lain
                     Ok(c) if !self.chosen && !self.known.is_empty() && c.id != self.known => self.search(),
@@ -469,13 +484,15 @@ impl App {
                         }
                         self.gray &= c.gray;
                         self.known = c.id.clone();
-                        self.ip = host;
+                        if queue(&host).is_none() {
+                            self.ip = host;
+                        }
                         self.show_ip = false;
                         self.link = Link::Online(c);
                         self.asked = Instant::now();
                         self.save();
                     }
-                    Err(_) if !self.chosen => self.search(),
+                    Err(_) if !self.chosen && queue(&host).is_none() => self.search(),
                     Err(e) => {
                         self.error = Some(e);
                         self.link = Link::Offline(("Not connected", "Tidak terhubung"), ("", ""));
@@ -652,9 +669,10 @@ impl App {
         match &self.link {
             Link::Online(c) if self.idle() => (pl.ok, c.name.clone(), tr("Ready", "Siap"), tr("Ready", "Siap")),
             Link::Online(c) => (pl.accent, c.name.clone(), busy, busy),
+            Link::Lost(c) if queue(&self.host).is_some() => (pl.err, c.name.clone(), tr("Offline", "Offline"), tr("Offline in Windows. Check that it is on and connected; retrying automatically", "Offline di Windows. Pastikan menyala dan tersambung; dicoba lagi otomatis")),
             Link::Lost(c) => (pl.err, c.name.clone(), tr("Not responding", "Tidak menjawab"), tr("Not responding. Check that it is on and on the same Wi-Fi; retrying automatically", "Tidak menjawab. Pastikan menyala dan satu Wi-Fi; dicoba lagi otomatis")),
             Link::Searching => (pl.border, tr("Looking for printers on Wi-Fi", "Mencari printer di Wi-Fi").into(), "", tr("This can take up to 40 seconds", "Bisa sampai 40 detik")),
-            Link::Connecting => (pl.border, tf!("Connecting to {}", "Menghubungi {}"; self.host), "", ""),
+            Link::Connecting => (pl.border, tf!("Connecting to {}", "Menghubungi {}"; queue(&self.host).unwrap_or(&self.host)), "", ""),
             Link::Offline(t, hint) => (pl.err, tr(t.0, t.1).to_string(), "", tr(hint.0, hint.1)),
         }
     }
@@ -801,6 +819,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 20.0;
                     if button(ui, tr("Change printer", "Ganti printer"), 124.0, 36.0, if self.show_ip { Kind::Picked } else { Kind::Plain }, idle).clicked() {
                         self.show_ip = !self.show_ip;
+                        worker::queues(self.out.clone());
                     }
                     if !inks.is_empty() {
                         ui.allocate_ui_with_layout(vec2(INK, 22.0 * inks.len() as f32), Layout::top_down(Align::Min), |ui| {
@@ -827,12 +846,17 @@ impl App {
                 self.error = None;
                 self.search();
             }
-            if self.found.len() > 1 && idle {
+            if !(self.found.is_empty() && self.queues.is_empty()) && idle {
                 let mut go = None;
-                let list = dropdown("printer", 180.0, tr("Choose a printer", "Pilih printer").into()).show_ui(ui, |ui| {
-                    for (n, ip) in &self.found {
-                        if ui.selectable_label(*ip == self.host, n).clicked() {
-                            go = Some(ip.clone());
+                let list = dropdown("printer", 220.0, tr("Choose a printer", "Pilih printer").into()).show_ui(ui, |ui| {
+                    for (head, list) in [(tr("On Wi-Fi", "Di Wi-Fi"), &self.found), (tr("Installed in Windows", "Terpasang di Windows"), &self.queues)] {
+                        if !list.is_empty() {
+                            ui.label(RichText::new(head).font(reg(12.5)).color(pl.muted));
+                        }
+                        for (n, ip) in list {
+                            if ui.selectable_label(*ip == self.host, n).clicked() {
+                                go = Some(ip.clone());
+                            }
                         }
                     }
                 });
@@ -2037,6 +2061,25 @@ mod tests {
         a.range.clear();
         a.refresh();
         assert!(a.want.is_some());
+    }
+
+    #[test]
+    fn printer_windows() {
+        let ctx = Context::default();
+        let host = "windows:Kantor";
+        let mut a = App::build(&ctx, &format!("{host}\n{host}\niso_a4_210x297mm\nTerang\nen\n"));
+        // namanya tidak muncul di kotak alamat IP
+        assert!(a.ip.is_empty() && a.host == host);
+        let c = Caps { id: host.into(), media: vec![Media::known("iso_a4_210x297mm").unwrap()], types: vec!["stationery".into()], dpis: vec![300], ..Default::default() };
+        a.out.0.send(Msg::Printer(host.into(), Ok(c))).unwrap();
+        a.receive(&ctx);
+        assert!(matches!(a.link, Link::Online(_)) && a.ip.is_empty());
+        a.start_scan(None);
+        assert!(a.error.is_some() && a.scan.busy.is_none());
+        // sedang offline saat dibuka: jangan pindah mencari printer lain di Wi-Fi
+        a.out.0.send(Msg::Printer(host.into(), Err("x".into()))).unwrap();
+        a.receive(&ctx);
+        assert!(matches!(a.link, Link::Offline(..)) && a.show_ip);
     }
 
     #[test]

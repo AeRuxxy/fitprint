@@ -11,6 +11,7 @@ mod raster;
 mod scan;
 mod scan_view;
 mod style;
+mod winprint;
 mod worker;
 
 fn main() -> eframe::Result {

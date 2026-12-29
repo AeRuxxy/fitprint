@@ -11,6 +11,7 @@ FitPrint was called CetakPas up to version 0.3.0. Your saved settings carry over
 ## Features
 
 - **Paper sizes straight from the printer.** The list is read from your printer over Wi-Fi, and you can add custom sizes in mm.
+- **Works with printers installed in Windows,** including USB printers, shared printers and Microsoft Print to PDF.
 - **A preview that matches the print.** Areas the printer can't reach are hatched, and every page you are about to print is checked for cut-off content.
 - **Three scales:** actual size 100%, Fit, and Fill.
 - **Several pages per side:** 2 or 4 pages on each side of the paper, or a booklet you fold in half.
@@ -30,9 +31,13 @@ FitPrint was called CetakPas up to version 0.3.0. Your saved settings carry over
 ## Requirements
 
 - 64-bit Windows 10 or 11.
-- A network printer that supports IPP and PWG Raster, on the same Wi-Fi. Mopria-certified printers usually do.
+- One of these:
+  - A network printer that supports IPP and PWG Raster, on the same Wi-Fi. Mopria-certified printers usually do.
+  - Any printer installed in Windows.
 
-So far it has only been tested with the HP DeskJet 2900 series. Other printers may work but are untested. Printers connected only by USB are not supported.
+If your printer works both ways, Wi-Fi is usually the better choice: it also shows ink levels, scans, and often offers more paper sizes. Through Windows, FitPrint can only offer the sizes the printer's driver lists.
+
+So far the Wi-Fi connection has only been tested with the HP DeskJet 2900 series, and Windows printing with the same printer and Microsoft Print to PDF. USB printers should work the same way but are untested. Other printers may work but are untested.
 
 To scan, the printer needs a scanner that supports eSCL and is connected over Wi-Fi.
 
@@ -56,7 +61,7 @@ The result is `target\release\fitprint.exe`. The app icon is embedded with `wind
 
 ## Printing
 
-1. Open FitPrint and choose **Print a file**. It looks for printers on your Wi-Fi automatically. If yours isn't found, choose **Change printer** and enter its IP address.
+1. Open FitPrint and choose **Print a file**. It looks for printers on your Wi-Fi automatically. If yours isn't found, choose **Change printer**, then pick a printer installed in Windows or enter an IP address.
 2. Drag a PDF, PNG or JPG into the window.
 3. Choose the paper that is in the tray, then check the preview.
 4. Press **Print**.
@@ -83,9 +88,10 @@ Higher resolutions take longer. On an HP DeskJet 2900 series, one color page tak
 cargo test
 ```
 
-Tests that need a real printer or extra files are skipped by default. None of the printer tests use paper, but `pindai_asli` scans whatever is on the glass and saves it to the temporary folder:
+Tests that need a real printer or extra files are skipped by default. Only `cetak_satu_lembar_di_kertas` uses paper: it prints one A4 page and needs `FITPRINT_PRINTER` (the printer's name in Windows) and `FITPRINT_FILE`. `pindai_asli` scans whatever is on the glass and saves it to the temporary folder:
 
 ```powershell
+cargo test windows -- --ignored   # prints to a temporary PDF through Microsoft Print to PDF
 $env:FITPRINT_HOST = "192.168.1.25"; cargo test asli -- --ignored
 ```
 
@@ -106,12 +112,13 @@ Code comments and [DESIGN.md](DESIGN.md), which records the design direction, ar
 | `src/style.rs` | Colors, fonts, and controls |
 | `src/worker.rs` | Background work: finding printers, previews, printing, and scanning |
 | `src/ipp.rs` | Talking to the printer (IPP) |
+| `src/winprint.rs` | Printing through printers installed in Windows |
 | `src/raster.rs` | Building the print data (PWG Raster) |
 | `src/doc.rs` | Opening files and placing pages on paper |
 
 ## Privacy
 
-Files are only sent to the printer on your network. FitPrint stores the printer's address and name, the paper size and presets, the theme, and the language in `%APPDATA%\FitPrint\config.txt`.
+Files are only sent to the printer you choose. FitPrint stores the printer's address or name, the paper size and presets, the theme, and the language in `%APPDATA%\FitPrint\config.txt`.
 
 ## License
 

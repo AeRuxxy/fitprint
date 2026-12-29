@@ -8,6 +8,7 @@ use crate::{
     plan::{numbers, Layout, Sheet, Side},
     raster,
     scan::{self, Page, Scanner, Setup},
+    winprint::{self, State},
 };
 use image::RgbImage;
 use std::{
@@ -31,6 +32,8 @@ const CANCEL: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 
 pub enum Msg {
     Found(Vec<(String, String)>),
+    /// Printer yang terpasang di Windows: nama, alamat
+    Queues(Vec<(String, String)>),
     Printer(String, Result<Caps, String>),
     /// Berkas yang diminta, dan ukuran halaman tiap berkas serta apakah berkasnya gambar
     Opened(Vec<Source>, Result<Vec<(Vec<(f32, f32)>, bool)>, String>),
@@ -81,6 +84,10 @@ pub fn discover(out: Out) {
         }
         out.send(Msg::Found(f));
     });
+}
+
+pub fn queues(out: Out) {
+    thread::spawn(move || out.send(Msg::Queues(winprint::list())));
 }
 
 /// Printer jaringan yang sudah dikenal Windows dan sedang menyala. Cepat, dan tetap jalan di Wi-Fi
@@ -330,9 +337,11 @@ fn run(o: &Order, out: &Out, cancel: &AtomicBool, answer: &Receiver<bool>) -> Re
     // yang dicetak harus sama dengan yang dilihat di pratinjau
     let doc = Stack::open(&o.sources, false)?;
     let fronts: Vec<&Side> = o.sheets.iter().map(|s| &s.front).collect();
+    // printer Windows menerima semua lembar sebagai satu dokumen
+    let send = if o.printer.queue().is_some() { spool } else { job };
     let mut done = 0;
     while done < fronts.len() {
-        match job(o, &doc, &fronts[done..], false, (done, fronts.len()), out, cancel)? {
+        match send(o, &doc, &fronts[done..], false, (done, fronts.len()), out, cancel)? {
             Some(n) => done += n,
             None => return Ok(false),
         }
@@ -345,7 +354,7 @@ fn run(o: &Order, out: &Out, cancel: &AtomicBool, answer: &Receiver<bool>) -> Re
         if wait(cancel, answer).is_none() || !paper(&o.printer, out, cancel, answer) {
             return Ok(false);
         }
-        if job(o, &doc, &[*b], true, (i, backs.len()), out, cancel)?.is_none() {
+        if send(o, &doc, &[*b], true, (i, backs.len()), out, cancel)?.is_none() {
             return Ok(false);
         }
     }
@@ -456,6 +465,61 @@ fn job(o: &Order, doc: &Stack, sides: &[&Side], back: bool, (done, all): (usize,
         }
         let quiet = || tr("The printer stopped answering. Check that it has paper and no error light.", "Printer berhenti menjawab. Cek kertasnya dan lampu peringatannya.").to_string();
         out.send(Msg::Trouble(if fails > 0 { Some(quiet()) } else { o.printer.trouble() }));
+        thread::sleep(Duration::from_millis(1000));
+    }
+}
+
+/// Seperti `job`, tetapi lewat driver Windows, dan semua sisi sekaligus.
+fn spool(o: &Order, doc: &Stack, sides: &[&Side], back: bool, at: (usize, usize), out: &Out, cancel: &AtomicBool) -> Result<Option<usize>, String> {
+    spool_to(None, o, doc, sides, back, at, out, cancel)
+}
+
+/// `to` = berkas tujuan untuk printer yang menulis berkas.
+#[allow(clippy::too_many_arguments)]
+fn spool_to(to: Option<&Path>, o: &Order, doc: &Stack, sides: &[&Side], back: bool, (done, all): (usize, usize), out: &Out, cancel: &AtomicBool) -> Result<Option<usize>, String> {
+    let name = o.sources.first().map(Source::name).unwrap_or_default();
+    let t = Ticket { name: &name, media: &o.look.media, kind: o.kind.as_deref(), quality: o.quality, gray: o.gray };
+    let Some(d) = winprint::Doc::start(o.printer.queue().unwrap_or_default(), &t, to)? else { return Ok(None) };
+    let dpi = d.dpi();
+    let mut last: Option<(&Side, RgbImage)> = None;
+    for (i, s) in sides.iter().copied().enumerate() {
+        if cancel.load(Relaxed) {
+            return Ok(None);
+        }
+        out.send(Msg::Progress(tf!("Preparing {} ({} of {all})", "Menyiapkan {} ({} dari {all})"; named(s), done + i + 1)));
+        // salinan berikutnya dari sisi yang sama tidak digambar ulang
+        let img = match last.take() {
+            Some((x, img)) if x == s => img,
+            _ => doc.compose(s, back, &o.look, dpi)?,
+        };
+        d.page(&img, dpi, o.gray)?;
+        last = Some((s, img));
+    }
+    drop(last);
+    if cancel.load(Relaxed) {
+        return Ok(None);
+    }
+    let job = d.finish()?;
+    out.send(Msg::Progress(tr("Printing through Windows", "Mencetak lewat Windows").into()));
+    // kapan Windows menerima pembatalan
+    let mut asked: Option<Instant> = None;
+    loop {
+        if cancel.load(Relaxed) && asked.is_none() {
+            out.send(Msg::Progress(tr("Cancelling", "Membatalkan").into()));
+            asked = job.cancel().then(Instant::now);
+        }
+        let state = job.state()?;
+        match state {
+            State::Done => return Ok(asked.is_none().then_some(sides.len())),
+            State::Deleted if cancel.load(Relaxed) => return Ok(None),
+            State::Deleted => return Err(tr("The print was cancelled in Windows.", "Cetakan dibatalkan dari Windows.").into()),
+            _ if asked.is_some_and(|t| t.elapsed() > CANCEL) => {
+                return Err(tr("The printer hasn't stopped the print yet. Check the printer before printing again.", "Printer belum menghentikan cetakannya. Cek printernya sebelum mencetak lagi.").into())
+            }
+            _ => {}
+        }
+        let stuck = || (state == State::Stuck).then(|| tr("Windows reports a problem with this print. Check the printer.", "Windows melaporkan masalah pada cetakan ini. Cek printernya.").to_string());
+        out.send(Msg::Trouble(o.printer.trouble().or_else(stuck)));
         thread::sleep(Duration::from_millis(1000));
     }
 }
@@ -682,6 +746,77 @@ mod tests {
         let _ = std::fs::remove_file(p);
         let side = vec![Some(0)];
         (job(&o, &doc, &[&side, &side], false, (0, 2), &Out(tx, Default::default()), &cancel), tries.load(Relaxed))
+    }
+
+    /// Seluruh jalur cetak Windows tanpa kertas: lewat Microsoft Print to PDF, lalu PDF-nya dibaca lagi.
+    #[test]
+    #[ignore]
+    fn cetak_lewat_windows() {
+        let tmp = |n: &str| std::env::temp_dir().join(format!("fitprint_win_{}_{n}", std::process::id()));
+        let (png, pdf) = (tmp("a.png"), tmp("b.pdf"));
+        // kotak merah 20 mm, pojok kiri atasnya di (30, 40) mm; gambar dianggap 300 dpi
+        let mm = |v: f32| (v / 25.4 * 300.0) as u32;
+        let red = |x: f32, y: f32| (30.0..50.0).contains(&x) && (40.0..60.0).contains(&y);
+        RgbImage::from_fn(mm(182.0), mm(257.0), |x, y| image::Rgb(if red(x as f32 * 25.4 / 300.0, y as f32 * 25.4 / 300.0) { [255, 0, 0] } else { [255; 3] })).save(&png).unwrap();
+        let printer = Printer { host: "windows:Microsoft Print to PDF".into() };
+        let c = printer.caps().unwrap();
+        let media = c.media.iter().find(|m| m.key == "jis_b5_182x257mm").unwrap().clone();
+        let look = Look { media, margins: c.margins, scale: Scale::Actual, layout: Layout::One };
+        let mut o = Order { printer, sources: vec![Source::File(png.clone())], sheets: vec![], look, kind: None, quality: 4, dpi: 600, gray: false };
+        let doc = Stack::open(&o.sources, false).unwrap();
+        let (side, off) = (vec![Some(0)], AtomicBool::new(false));
+        let (tx, _rx) = channel();
+        let out = Out(tx, Default::default());
+        for gray in [false, true] {
+            o.gray = gray;
+            assert_eq!(spool_to(Some(&pdf), &o, &doc, &[&side, &side], false, (0, 2), &out, &off), Ok(Some(2)));
+            let made = Stack::open(&[Source::File(pdf.clone())], true).unwrap();
+            let size = made.files()[0].0.clone();
+            assert!(size.len() == 2 && (size[0].0 - 182.0).abs() < 1.0 && (size[0].1 - 257.0).abs() < 1.0, "{size:?}");
+            let img = made.compose(&side, false, &Look { margins: [0.0; 4], ..o.look.clone() }, 300).unwrap();
+            let at = |x: f32, y: f32| img.get_pixel(mm(x), mm(y)).0;
+            for (x, y) in [(31.0, 41.0), (49.0, 59.0)] {
+                let p = at(x, y);
+                assert!(if gray { p[0] < 120 && p[0].abs_diff(p[2]) < 9 } else { p[0] > 200 && p[1] < 60 && p[2] < 60 }, "{gray} {p:?}");
+            }
+            for (x, y) in [(29.0, 50.0), (51.0, 50.0), (40.0, 39.0), (40.0, 61.0)] {
+                assert!(at(x, y).iter().all(|v| *v > 235), "{gray} {:?}", at(x, y));
+            }
+            drop(made);
+            std::fs::remove_file(&pdf).unwrap();
+        }
+        // batal sebelum halaman pertama: tidak ada yang tercetak
+        assert_eq!(spool_to(Some(&pdf), &o, &doc, &[&side], false, (0, 1), &out, &AtomicBool::new(true)), Ok(None));
+        let _ = std::fs::remove_file(pdf);
+        let _ = std::fs::remove_file(png);
+    }
+
+    /// MEMAKAI KERTAS: satu lembar A4 berwarna. FITPRINT_PRINTER = nama printer di Windows, FITPRINT_FILE = berkasnya.
+    #[test]
+    #[ignore]
+    fn cetak_satu_lembar_di_kertas() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("isi {k}"));
+        let printer = Printer { host: format!("{}{}", winprint::PREFIX, env("FITPRINT_PRINTER")) };
+        let look = Look { media: Media::known("iso_a4_210x297mm").unwrap(), margins: printer.caps().unwrap().margins, scale: Scale::Actual, layout: Layout::One };
+        let sheets = vec![Sheet { front: vec![Some(0)], back: None }];
+        let o = Order { printer, sources: vec![Source::File(env("FITPRINT_FILE").into())], sheets, look, kind: None, quality: 4, dpi: 600, gray: false };
+        let (tx, rx) = channel();
+        let log = thread::spawn(move || {
+            let start = Instant::now();
+            for m in rx {
+                match m {
+                    Msg::Progress(t) => println!("{:?} {t}", start.elapsed()),
+                    Msg::Trouble(Some(t)) => println!("{:?} ! {t}", start.elapsed()),
+                    Msg::NoPaper(_) => println!("tray kosong"),
+                    _ => {}
+                }
+            }
+        });
+        // tray kosong: tidak ada yang menjawab, jadi batal sendiri
+        let (_, answer) = channel();
+        let r = run(&o, &Out(tx, Default::default()), &AtomicBool::new(false), &answer);
+        log.join().unwrap();
+        assert_eq!(r, Ok(true));
     }
 
     #[test]
