@@ -220,6 +220,9 @@ pub fn grid(look: &Look, wide: bool, back: bool) -> Grid {
     Grid { w, h, turn, margins, cells }
 }
 
+/// Gambar terbesar yang dirender sekaligus, dalam titik.
+pub const MAX_PX: u64 = 120_000_000;
+
 pub enum Doc {
     /// Sengaja tidak pernah dilepas: Windows.Data.Pdf crash saat proses ditutup
     /// kalau dokumen yang sudah dirender dilepas lebih dulu.
@@ -281,7 +284,7 @@ impl Doc {
 
     fn render(&self, page: usize, w: u32, h: u32) -> Result<RgbImage, String> {
         // shortcut: halaman dirender utuh, ganti ke render per potongan kalau butuh poster besar
-        if w as u64 * h as u64 > 120_000_000 {
+        if w as u64 * h as u64 > MAX_PX {
             return Err(tr("This page is too large for actual size. Use the Fit scale.", "Halaman ini terlalu besar untuk ukuran asli. Pakai skala Paskan.").into());
         }
         match self {

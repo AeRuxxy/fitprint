@@ -1,5 +1,6 @@
 //! Printer yang terpasang di Windows (USB, dibagikan, PDF): kemampuan, status, dan cetak lewat drivernya (GDI).
 use crate::{
+    doc::MAX_PX,
     ipp::{Caps, Media, Ticket},
     lang::{tf, tr},
     raster::luma,
@@ -51,15 +52,25 @@ fn open(name: &str) -> Res<Handle> {
 }
 
 /// Pola Windows: tanya besarnya dulu, lalu isi. u64 supaya struktur di dalamnya sejajar.
+/// Isinya bisa bertambah di antara keduanya, jadi diulang dengan ukuran yang baru.
 fn fetch(call: impl Fn(Option<&mut [u8]>, &mut u32) -> bool) -> Option<Vec<u64>> {
     let mut need = 0;
     call(None, &mut need);
     if need == 0 {
         return None;
     }
-    let mut b = vec![0u64; (need as usize).div_ceil(8)];
-    let bytes = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), need as usize) };
-    call(Some(bytes), &mut need).then_some(b)
+    for _ in 0..5 {
+        let size = need as usize;
+        let mut b = vec![0u64; size.div_ceil(8)];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), size) };
+        if call(Some(bytes), &mut need) {
+            return Some(b);
+        }
+        if need as usize <= size {
+            break;
+        }
+    }
+    None
 }
 
 /// Semua printer di Windows: (nama, alamat).
@@ -148,9 +159,7 @@ fn custom(name: &str) -> Option<(f32, f32, f32, f32)> {
 }
 
 pub fn caps(name: &str) -> Res<Caps> {
-    if status(name)?.1 {
-        return Err(tf!("Windows says {name} is offline. Check that it is on and connected.", "Menurut Windows, {name} sedang offline. Pastikan menyala dan tersambung."));
-    }
+    let (_, offline) = status(name)?;
     let media: Vec<Media> = papers(name).into_iter().map(|p| p.1).collect();
     if media.is_empty() {
         return Err(tr("This printer's Windows driver doesn't list any paper sizes.", "Driver Windows printer ini tidak menyebutkan ukuran kertas.").into());
@@ -171,6 +180,7 @@ pub fn caps(name: &str) -> Res<Caps> {
         gray: true,
         custom: custom(name),
         media,
+        offline,
         inks: vec![],
     })
 }
@@ -320,7 +330,8 @@ impl Doc {
 
     /// Titik per inci menurut driver pada kualitas yang dipilih.
     pub fn dpi(&self) -> u32 {
-        self.dc.get(LOGPIXELSX).clamp(1, 600) as u32
+        let [w, h, dx, dy] = self.dc.paper();
+        sharpness(w as f64 / dx as f64, h as f64 / dy as f64, dx)
     }
 
     /// Satu sisi kertas penuh, termasuk tepi yang tidak tercetak.
@@ -361,6 +372,13 @@ impl Doc {
         }
         Ok(self.job.take().unwrap())
     }
+}
+
+/// Ketajaman untuk kertas sebesar ini (inci): 600 dpi, atau kurang kalau gambarnya akan melewati batas perender.
+fn sharpness(w: f64, h: f64, device: i32) -> u32 {
+    // sedikit di bawah batas, karena lebar dan tinggi dibulatkan ke titik terdekat
+    let most = (MAX_PX as f64 * 0.998 / (w * h)).sqrt() as u32;
+    (device.max(1) as u32).min(600).min(most.max(1))
 }
 
 impl Drop for Doc {
@@ -409,6 +427,29 @@ mod tests {
         assert_eq!(state(JOB_STATUS_PRINTING | JOB_STATUS_PAPEROUT), State::Stuck);
         assert_eq!(state(JOB_STATUS_RETAINED | JOB_STATUS_PRINTED), State::Done);
         assert_eq!(state(JOB_STATUS_ERROR | JOB_STATUS_DELETING), State::Deleted);
+    }
+
+    #[test]
+    fn kertas_besar_tetap_bisa_dirender() {
+        let px = |mm: f64, dpi: u32| (mm / 25.4 * dpi as f64).round() as u64;
+        for (w, h) in [(210.0, 297.0), (431.8, 558.8), (420.0, 594.0), (841.0, 1189.0), (2000.0, 2000.0)] {
+            let d = sharpness(w / 25.4, h / 25.4, 1200);
+            assert!(px(w, d) * px(h, d) <= MAX_PX && d >= 100, "{w}x{h}: {d}");
+        }
+        assert_eq!((sharpness(8.27, 11.69, 600), sharpness(8.27, 11.69, 300)), (600, 300));
+    }
+
+    #[test]
+    fn ukuran_bertambah_di_tengah_jalan() {
+        // butuh 8 byte saat ditanya, 24 saat diisi
+        let b = fetch(|b, need| {
+            *need = if b.is_none() { 8 } else { 24 };
+            b.is_some_and(|b| b.len() >= 24)
+        });
+        assert_eq!(b.map(|b| b.len()), Some(3));
+        // gagal karena sebab lain tidak diulang terus
+        let tries = Cell::new(0);
+        assert!(fetch(|_, need| { tries.set(tries.get() + 1); *need = 8; false }).is_none() && tries.get() == 2);
     }
 
     #[test]

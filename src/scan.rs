@@ -193,7 +193,7 @@ impl Scanner {
     }
 
     fn lost(&self, e: io::Error) -> String {
-        tf!("The printer at {} isn't responding. Check that it is on and on the same Wi-Fi. ({e})", "Printer di {} tidak menjawab. Pastikan menyala dan satu Wi-Fi. ({e})"; self.host)
+        tf!("The printer at {} isn't responding. Check that it is on and on the same Wi-Fi. If it still doesn't answer, turn it off and on. ({e})", "Printer di {} tidak menjawab. Pastikan menyala dan satu Wi-Fi. Kalau tetap tidak menjawab, matikan lalu nyalakan lagi. ({e})"; self.host)
     }
 }
 

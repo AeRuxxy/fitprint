@@ -88,7 +88,7 @@ Higher resolutions take longer. On an HP DeskJet 2900 series, one color page tak
 cargo test
 ```
 
-Tests that need a real printer or extra files are skipped by default. Only `cetak_satu_lembar_di_kertas` uses paper: it prints one A4 page and needs `FITPRINT_PRINTER` (the printer's name in Windows) and `FITPRINT_FILE`. `pindai_asli` scans whatever is on the glass and saves it to the temporary folder:
+Tests that need a real printer or extra files are skipped by default. Only `cetak_satu_lembar_di_kertas` uses paper: it prints one A4 page and needs `FITPRINT_PRINTER` (an IP address, or the printer's name in Windows) and `FITPRINT_FILE`. `pindai_asli` scans whatever is on the glass and saves it to the temporary folder:
 
 ```powershell
 cargo test windows -- --ignored   # prints to a temporary PDF through Microsoft Print to PDF
@@ -118,7 +118,7 @@ Code comments and [DESIGN.md](DESIGN.md), which records the design direction, ar
 
 ## Privacy
 
-Files are only sent to the printer you choose. FitPrint stores the printer's address or name, the paper size and presets, the theme, and the language in `%APPDATA%\FitPrint\config.txt`.
+Files are only sent to the printer you choose. When a search finds nothing, FitPrint also checks for a printer at nearby addresses on your home network. FitPrint stores the printer's address or name, the paper size and presets, the theme, and the language in `%APPDATA%\FitPrint\config.txt`.
 
 ## License
 

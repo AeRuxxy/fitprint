@@ -259,7 +259,7 @@ impl App {
             link: Link::Searching,
             found: vec![],
             queues: vec![],
-            ip: if queue(&host).is_some() { String::new() } else { host.clone() },
+            ip: if host.parse::<std::net::Ipv4Addr>().is_ok() { host.clone() } else { String::new() },
             host,
             known,
             asked: Instant::now(),
@@ -306,7 +306,7 @@ impl App {
 
     fn search(&mut self) {
         self.link = Link::Searching;
-        worker::discover(self.out.clone());
+        worker::discover(self.host.clone(), self.out.clone());
     }
 
     fn connect(&mut self, host: String, chosen: bool) {
@@ -395,10 +395,12 @@ impl App {
 
     /// Tanya kabar printer berkala, supaya tr("Ready", "Siap") dan sisa tinta tidak basi.
     fn pulse(&mut self, ctx: &Context) {
-        if !self.idle() || self.waiting || !matches!(self.link, Link::Online(_) | Link::Lost(_)) {
+        // printer yang tidak ditemukan juga dicoba lagi: ia bisa baru dinyalakan
+        let offline = matches!(self.link, Link::Offline(..)) && !self.host.is_empty();
+        if !self.idle() || self.waiting || !(offline || matches!(self.link, Link::Online(_) | Link::Lost(_))) {
             return;
         }
-        let every = Duration::from_secs(if ctx.input(|i| i.focused) { 15 } else { 60 });
+        let every = Duration::from_secs(if ctx.input(|i| i.focused) && !offline { 15 } else { 60 });
         match every.checked_sub(self.asked.elapsed()) {
             Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
             _ => {
@@ -440,11 +442,14 @@ impl App {
         self.caps().map_or([3.0, 3.0, 12.7, 3.0], |c| c.margins)
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
         // tes tidak boleh menimpa setelan pemakai
         if let Some(p) = config("FitPrint").filter(|_| !cfg!(test)) {
-            let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, format!("{}\n{}\n{}\n{}\n{}\n", self.host, self.known, self.media.key, theme_key(self.theme), tr("en", "id")) + &preset::save(&self.presets));
+            let text = format!("{}\n{}\n{}\n{}\n{}\n", self.host, self.known, self.media.key, theme_key(self.theme), tr("en", "id")) + &preset::save(&self.presets);
+            let done = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| worker::replace(&p, text.as_bytes()));
+            if let Err(e) = done {
+                self.error = Some(tf!("Couldn't save your settings. ({e})", "Setelan gagal disimpan. ({e})"));
+            }
         }
     }
 
@@ -484,7 +489,8 @@ impl App {
                         }
                         self.gray &= c.gray;
                         self.known = c.id.clone();
-                        if queue(&host).is_none() {
+                        // kotaknya hanya menerima IPv4
+                        if host.parse::<std::net::Ipv4Addr>().is_ok() {
                             self.ip = host;
                         }
                         self.show_ip = false;
@@ -495,7 +501,7 @@ impl App {
                     Err(_) if !self.chosen && queue(&host).is_none() => self.search(),
                     Err(e) => {
                         self.error = Some(e);
-                        self.link = Link::Offline(("Not connected", "Tidak terhubung"), ("", ""));
+                        self.link = Link::Offline(("Not connected", "Tidak terhubung"), ("Retrying automatically every minute", "Dicoba lagi otomatis tiap menit"));
                         self.show_ip = true;
                     }
                 },
@@ -504,6 +510,17 @@ impl App {
                     self.waiting = false;
                     self.asked = Instant::now();
                     if host == self.host && self.idle() {
+                        // baru ketemu lagi: lewat jalur sambungan biasa supaya kertasnya ikut dicocokkan
+                        if matches!(self.link, Link::Offline(..)) {
+                            if let Ok(c) = r {
+                                if self.chosen || c.id == self.known {
+                                    // pesan gagal menyambung tidak berlaku lagi
+                                    self.error = self.error.take().filter(|_| self.mode != Mode::Menu);
+                                    self.out.send(Msg::Printer(host, Ok(c)));
+                                }
+                            }
+                            continue;
+                        }
                         self.link = match (std::mem::replace(&mut self.link, Link::Searching), r) {
                             // jawaban dari printer lain di IP yang sama tidak dihitung
                             (Link::Online(_) | Link::Lost(_), Ok(c)) if c.id == self.known => Link::Online(c),
@@ -667,10 +684,11 @@ impl App {
     fn status(&self, pl: &Pal) -> (Color32, String, &'static str, &'static str) {
         let busy = if self.job.is_some() { tr("Printing", "Sedang mencetak") } else { tr("Scanning", "Sedang memindai") };
         match &self.link {
+            Link::Online(c) if self.idle() && c.offline => (pl.warn, c.name.clone(), tr("Offline in Windows", "Offline di Windows"), tr("Windows says it is offline, but you can still print. If nothing comes out, check that it is on and connected", "Menurut Windows sedang offline, tetapi tetap bisa mencetak. Kalau tidak ada yang keluar, pastikan menyala dan tersambung")),
             Link::Online(c) if self.idle() => (pl.ok, c.name.clone(), tr("Ready", "Siap"), tr("Ready", "Siap")),
             Link::Online(c) => (pl.accent, c.name.clone(), busy, busy),
-            Link::Lost(c) if queue(&self.host).is_some() => (pl.err, c.name.clone(), tr("Offline", "Offline"), tr("Offline in Windows. Check that it is on and connected; retrying automatically", "Offline di Windows. Pastikan menyala dan tersambung; dicoba lagi otomatis")),
-            Link::Lost(c) => (pl.err, c.name.clone(), tr("Not responding", "Tidak menjawab"), tr("Not responding. Check that it is on and on the same Wi-Fi; retrying automatically", "Tidak menjawab. Pastikan menyala dan satu Wi-Fi; dicoba lagi otomatis")),
+            Link::Lost(c) if queue(&self.host).is_some() => (pl.err, c.name.clone(), tr("Not responding", "Tidak menjawab"), tr("Windows can't reach it. Check that it is on and connected; retrying automatically", "Windows tidak bisa menghubunginya. Pastikan menyala dan tersambung; dicoba lagi otomatis")),
+            Link::Lost(c) => (pl.err, c.name.clone(), tr("Not responding", "Tidak menjawab"), tr("Not responding. Check that it is on, has paper, and is on the same Wi-Fi; retrying automatically", "Tidak menjawab. Pastikan menyala, ada kertasnya, dan satu Wi-Fi; dicoba lagi otomatis")),
             Link::Searching => (pl.border, tr("Looking for printers on Wi-Fi", "Mencari printer di Wi-Fi").into(), "", tr("This can take up to 40 seconds", "Bisa sampai 40 detik")),
             Link::Connecting => (pl.border, tf!("Connecting to {}", "Menghubungi {}"; queue(&self.host).unwrap_or(&self.host)), "", ""),
             Link::Offline(t, hint) => (pl.err, tr(t.0, t.1).to_string(), "", tr(hint.0, hint.1)),
@@ -1781,15 +1799,26 @@ fn back(ui: &mut Ui, on: bool) -> Response {
 }
 
 /// Nama tinta, persennya, dan apakah hampir habis. Persen di luar 0..=100 berarti tidak diketahui.
-fn ink_text(name: &str, pct: i32) -> (bool, &'static str, String, bool) {
-    let color = name.contains("color") || name.contains("colour");
+/// Tinta di dalamnya (urutan `Pal::cmy`; kosong = hitam), label, persen, hampir habis?
+fn ink_text(name: &str, pct: i32) -> (&'static [usize], &'static str, String, bool) {
+    let name = name.to_lowercase();
+    let (inks, title): (&[usize], _) = if name.contains("cyan") {
+        (&[0], tr("Cyan", "Sian"))
+    } else if name.contains("magenta") {
+        (&[1], tr("Magenta", "Magenta"))
+    } else if name.contains("yellow") {
+        (&[2], tr("Yellow", "Kuning"))
+    } else if name.contains("color") || name.contains("colour") {
+        (&[0, 1, 2], tr("Color", "Warna"))
+    } else {
+        (&[], tr("Black", "Hitam"))
+    };
     let known = (0..=100).contains(&pct);
-    let title = if !known { tr("Ink", "Tinta") } else if color { tr("Color", "Warna") } else { tr("Black", "Hitam") };
-    (color, title, if known { format!("{pct}%") } else { "--".into() }, (0..15).contains(&pct))
+    (inks, if known { title } else { tr("Ink", "Tinta") }, if known { format!("{pct}%") } else { "--".into() }, (0..15).contains(&pct))
 }
 
 /// Kartrid warna berisi tiga tinta dalam satu wadah, jadi isinya dibagi sian, magenta, dan kuning.
-fn ink_bar(p: &Painter, r: Rect, color: bool, low: bool, pct: i32, pl: &Pal) {
+fn ink_bar(p: &Painter, r: Rect, inks: &[usize], low: bool, pct: i32, pl: &Pal) {
     let round = (r.height() / 2.0) as u8;
     p.rect_filled(r, round, pl.control);
     let w = r.width() * pct.clamp(0, 100) as f32 / 100.0;
@@ -1797,22 +1826,23 @@ fn ink_bar(p: &Painter, r: Rect, color: bool, low: bool, pct: i32, pl: &Pal) {
         return;
     }
     let full = Rect::from_min_size(r.min, vec2(w, r.height()));
-    if low || !color {
+    if low || inks.is_empty() {
         p.rect_filled(full, round, if low { pl.warn } else { pl.text2 });
         return;
     }
-    for (i, ink) in pl.cmy.into_iter().enumerate() {
-        let part = Rect::from_min_size(r.min + vec2(w / 3.0 * i as f32, 0.0), vec2(w / 3.0, r.height()));
-        let c = CornerRadius { nw: if i == 0 { round } else { 0 }, sw: if i == 0 { round } else { 0 }, ne: if i == 2 { round } else { 0 }, se: if i == 2 { round } else { 0 } };
-        p.rect_filled(part, c, ink);
+    let each = w / inks.len() as f32;
+    for (i, ink) in inks.iter().enumerate() {
+        let part = Rect::from_min_size(r.min + vec2(each * i as f32, 0.0), vec2(each, r.height()));
+        let (left, right) = (if i == 0 { round } else { 0 }, if i + 1 == inks.len() { round } else { 0 });
+        p.rect_filled(part, CornerRadius { nw: left, sw: left, ne: right, se: right }, pl.cmy[*ink]);
     }
 }
 
 fn ink_small(ui: &mut Ui, name: &str, pct: i32) {
     let pl = pal(ui);
-    let (color, title, value, low) = ink_text(name, pct);
+    let (inks, title, value, low) = ink_text(name, pct);
     let (r, _) = ui.allocate_exact_size(vec2(36.0, 6.0), Sense::hover());
-    ink_bar(ui.painter(), r, color, low, pct, pl);
+    ink_bar(ui.painter(), r, inks, low, pct, pl);
     let font = if low { semi(12.5) } else { reg(12.5) };
     ui.label(RichText::new(format!("{title} {value}")).font(font).color(if low { pl.warn_ink } else { pl.text2 }));
     ui.add_space(8.0);
@@ -1823,13 +1853,13 @@ const INK: f32 = 216.0;
 
 fn ink_large(ui: &mut Ui, name: &str, pct: i32) {
     let pl = pal(ui);
-    let (color, title, value, low) = ink_text(name, pct);
+    let (inks, title, value, low) = ink_text(name, pct);
     let (ink, font) = if low { (pl.warn_ink, semi(14.0)) } else { (pl.text2, reg(14.0)) };
     let (r, resp) = ui.allocate_exact_size(vec2(INK, 22.0), Sense::hover());
     let p = ui.painter();
     p.text(r.left_center(), Align2::LEFT_CENTER, title, font, ink);
     p.text(r.right_center(), Align2::RIGHT_CENTER, &value, num(13.0), ink);
-    ink_bar(p, Rect::from_center_size(r.center() + vec2(8.0, 0.0), vec2(112.0, 6.0)), color, low, pct, pl);
+    ink_bar(p, Rect::from_center_size(r.center() + vec2(8.0, 0.0), vec2(112.0, 6.0)), inks, low, pct, pl);
     resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{title} {value}")));
 }
 
@@ -2080,6 +2110,43 @@ mod tests {
         a.out.0.send(Msg::Printer(host.into(), Err("x".into()))).unwrap();
         a.receive(&ctx);
         assert!(matches!(a.link, Link::Offline(..)) && a.show_ip);
+    }
+
+    #[test]
+    fn nama_tinta() {
+        let of = |n: &str| (ink_text(n, 50).0, ink_text(n, 50).1);
+        assert_eq!(of("color ink"), (&[0, 1, 2][..], "Color"));
+        assert_eq!(of("Tri-Color Cartridge"), (&[0, 1, 2][..], "Color"));
+        assert_eq!((of("Cyan Ink"), of("magenta"), of("Yellow")), ((&[0][..], "Cyan"), (&[1][..], "Magenta"), (&[2][..], "Yellow")));
+        assert_eq!(of("Black Ink"), (&[][..], "Black"));
+        assert_eq!(ink_text("cyan", -2).1, "Ink");
+    }
+
+    #[test]
+    fn tersambung_lagi_sendiri() {
+        let ctx = Context::default();
+        let host = "192.168.1.9";
+        let caps = |id: &str| Caps { id: id.into(), media: vec![Media::known("iso_a4_210x297mm").unwrap()], types: vec!["stationery".into()], dpis: vec![300], ..Default::default() };
+        let mut a = App::build(&ctx, &format!("{host}\nHP\niso_a4_210x297mm\nTerang\nen\n"));
+        let off = |a: &mut App| a.link = Link::Offline(("", ""), ("", ""));
+        let news = |a: &mut App, r| {
+            a.waiting = true;
+            a.out.0.send(Msg::Pulse(host.into(), r)).unwrap();
+            a.receive(&ctx);
+            assert!(!a.waiting);
+        };
+        off(&mut a);
+        news(&mut a, Err("x".into()));
+        assert!(matches!(a.link, Link::Offline(..)));
+        // printer lain di IP lama tidak dipakai, kecuali IP itu dipilih pengguna sendiri
+        news(&mut a, Ok(caps("Lain")));
+        assert!(matches!(a.link, Link::Offline(..)));
+        news(&mut a, Ok(caps("HP")));
+        assert!(matches!(a.link, Link::Online(_)) && a.known == "HP");
+        off(&mut a);
+        a.chosen = true;
+        news(&mut a, Ok(caps("Lain")));
+        assert!(matches!(a.link, Link::Online(_)) && a.known == "Lain");
     }
 
     #[test]

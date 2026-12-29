@@ -6,6 +6,8 @@ use crate::{
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    thread,
     time::Duration,
 };
 
@@ -101,6 +103,8 @@ pub struct Caps {
     pub types: Vec<String>,
     pub dpis: Vec<u32>,
     pub gray: bool,
+    /// Windows menandainya offline. Tandanya bisa keliru, jadi hanya peringatan.
+    pub offline: bool,
     /// (nama, persen)
     pub inks: Vec<(String, i32)>,
 }
@@ -223,12 +227,59 @@ pub(crate) struct Request<'a> {
 /// HTTP ditulis sendiri karena printer HP DeskJet 2900 tidak menjawab kalau nama header huruf kecil,
 /// sedangkan pustaka HTTP Rust selalu mengirim huruf kecil.
 pub(crate) fn http(q: &Request, limit: Option<Duration>) -> io::Result<Reply> {
-    let Request { host, port, method, path, kind, body, tail, max } = *q;
+    talk(dial(q.host, q.port, limit)?, q)
+}
+
+fn dial(host: &str, port: u16, limit: Option<Duration>) -> io::Result<TcpStream> {
     let addr = (host, port).to_socket_addrs()?.next().ok_or(io::ErrorKind::AddrNotAvailable)?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
     s.set_read_timeout(limit)?;
     s.set_write_timeout(limit)?;
-    write!(s, "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n")?;
+    Ok(s)
+}
+
+/// Alamat IPv6 di dalam URL: berkurung siku, tanpa nomor antarmuka laptop ini.
+fn in_url(host: &str) -> String {
+    if host.contains(':') { format!("[{}]", host.split('%').next().unwrap_or(host)) } else { host.into() }
+}
+
+/// Sambungan tanpa batas waktu yang tetap bisa dihentikan. Dibuat tidak memblokir karena di Windows
+/// menutup soket dari thread lain tidak membangunkan pembacaan yang sedang menunggu.
+struct Stoppable<'a>(TcpStream, &'a AtomicBool);
+
+impl Stoppable<'_> {
+    fn wait<T>(&mut self, mut go: impl FnMut(&mut TcpStream) -> io::Result<T>) -> io::Result<T> {
+        loop {
+            if self.1.load(Relaxed) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            match go(&mut self.0) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                r => return r,
+            }
+        }
+    }
+}
+
+impl Read for Stoppable<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.wait(|s| s.read(b))
+    }
+}
+
+impl Write for Stoppable<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        // sedikit-sedikit: Windows menampung kiriman sebesar apa pun sekaligus, lalu tetap mengirimnya setelah ditinggalkan
+        self.wait(|s| s.write(&b[..b.len().min(64 << 10)]))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn talk(mut s: impl Read + Write, q: &Request) -> io::Result<Reply> {
+    let Request { host, port, method, path, kind, body, tail, max } = *q;
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: {}:{port}\r\n", in_url(host))?;
     if let Some(kind) = kind {
         write!(s, "Content-Type: {kind}\r\nContent-Length: {}\r\n", body.len() + tail.len())?;
     }
@@ -321,16 +372,16 @@ impl Printer {
     }
 
     fn uri(&self) -> String {
-        format!("ipp://{}/ipp/print", self.host)
+        format!("ipp://{}/ipp/print", in_url(&self.host))
     }
 
     fn send(&self, body: &[u8], limit: Option<Duration>) -> Res<Vec<(String, Val)>> {
-        self.send_with(body, &[], limit)
+        self.send_with(dial(&self.host, 631, limit), body, &[])
     }
 
-    fn send_with(&self, body: &[u8], tail: &[u8], limit: Option<Duration>) -> Res<Vec<(String, Val)>> {
+    fn send_with(&self, s: io::Result<impl Read + Write>, body: &[u8], tail: &[u8]) -> Res<Vec<(String, Val)>> {
         let q = Request { host: &self.host, port: 631, method: "POST", path: "/ipp/print", kind: Some("application/ipp"), body, tail, max: 8 << 20 };
-        let raw = http(&q, limit).and_then(ok).map_err(|e| tf!("The printer at {} isn't responding. Check that it is on and on the same Wi-Fi. ({e})", "Printer di {} tidak menjawab. Pastikan menyala dan satu Wi-Fi. ({e})"; self.host))?;
+        let raw = s.and_then(|s| talk(s, &q)).and_then(ok).map_err(|e| tf!("The printer at {} isn't responding. Check that it is on, has paper, and is on the same Wi-Fi. If it still doesn't answer, turn it off and on. ({e})", "Printer di {} tidak menjawab. Pastikan menyala, ada kertasnya, dan satu Wi-Fi. Kalau tetap tidak menjawab, matikan lalu nyalakan lagi. ({e})"; self.host))?;
         let (st, a) = parse(&raw)?;
         match st {
             0..=0xff => Ok(a),
@@ -407,13 +458,14 @@ impl Printer {
         b
     }
 
-    /// Tanpa batas waktu: printer menahan kiriman selama ia mencetak atau kehabisan kertas.
-    pub fn document(&self, id: i32, data: &[u8]) -> Res<()> {
+    /// Tanpa batas waktu: printer menahan kiriman selama ia mencetak atau kehabisan kertas. `stop` memutusnya.
+    pub fn document(&self, id: i32, data: &[u8], stop: &AtomicBool) -> Res<()> {
         let mut b = self.job(6, id);
         attr(&mut b, 0x49, "document-format", b"image/pwg-raster");
         attr(&mut b, 0x22, "last-document", &[1]);
         b.push(3);
-        self.send_with(&b, data, None).map(|_| ())
+        let s = dial(&self.host, 631, None).and_then(|s| s.set_nonblocking(true).map(|_| Stoppable(s, stop)));
+        self.send_with(s, &b, data).map(|_| ())
     }
 
     pub fn cancel(&self, id: i32) -> Res<()> {
@@ -520,6 +572,12 @@ mod tests {
         for n in 0..b.len() {
             assert!(parse(&b[..n]).is_err());
         }
+    }
+
+    #[test]
+    fn alamat_ipv6_di_url() {
+        assert_eq!(in_url("192.168.1.25"), "192.168.1.25");
+        assert_eq!(in_url("fe80::1%11"), "[fe80::1]");
     }
 
     #[test]

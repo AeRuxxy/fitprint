@@ -76,9 +76,13 @@ impl Out {
     }
 }
 
-pub fn discover(out: Out) {
+/// `last` = alamat printer terakhir
+pub fn discover(last: String, out: Out) {
     thread::spawn(move || {
         let mut f = known();
+        if f.is_empty() {
+            f = nearby(&last);
+        }
         if f.is_empty() {
             f = find().unwrap_or_default();
         }
@@ -102,13 +106,45 @@ fn known() -> Vec<(String, String)> {
             }
         }
     }
-    let ask: Vec<_> = ips.into_iter().map(|host| thread::spawn(move || Some((Printer { host: host.clone() }.caps().ok()?.id, host)))).collect();
-    ask.into_iter().filter_map(|t| t.join().ok()?).collect()
+    // printer yang sama bisa tercatat dengan dua alamat; IPv4 didahulukan
+    ips.sort_by_key(|ip| ip.contains(':'));
+    ask(ips)
 }
 
-/// "http://192.168.1.25:3911/" -> "192.168.1.25"
+/// Printer di sekitar alamat terakhir: router bisa memberinya alamat baru, dan pencarian Windows
+/// tidak menemukan apa-apa di Wi-Fi yang menahan siarannya.
+// shortcut: hanya 254 alamat dengan awalan yang sama, cukup untuk router rumahan
+fn nearby(last: &str) -> Vec<(String, String)> {
+    let Some(ip) = last.parse::<std::net::Ipv4Addr>().ok().filter(|ip| ip.is_private()) else { return vec![] };
+    let [a, b, c, _] = ip.octets();
+    let open = |d: u8| {
+        let ip = std::net::Ipv4Addr::new(a, b, c, d);
+        thread::spawn(move || std::net::TcpStream::connect_timeout(&(ip, 631).into(), Duration::from_millis(1500)).ok().map(|_| ip.to_string()))
+    };
+    let all: Vec<_> = (1..=254).map(open).collect();
+    ask(all.into_iter().filter_map(|t| t.join().ok()?).collect())
+}
+
+/// Tanyai semua alamat ini sekaligus; hasilnya (nama, alamat) printer yang menjawab.
+fn ask(ips: Vec<String>) -> Vec<(String, String)> {
+    let ask: Vec<_> = ips.into_iter().map(|host| thread::spawn(move || Some((Printer { host: host.clone() }.caps().ok()?.id, host)))).collect();
+    let mut found: Vec<(String, String)> = vec![];
+    for f in ask.into_iter().filter_map(|t| t.join().ok()?) {
+        if f.0.is_empty() || !found.iter().any(|x| x.0 == f.0) {
+            found.push(f);
+        }
+    }
+    found
+}
+
+/// "http://192.168.1.25:3911/" -> "192.168.1.25", "http://[fe80::1%11]:3911/" -> "fe80::1%11"
 fn host_of(url: &str) -> Option<String> {
-    let h = url.split("://").nth(1)?.split([':', '/']).next()?;
+    let rest = url.split("://").nth(1)?;
+    if let Some((h, _)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        // nomor antarmuka setelah % harus ikut, kalau tidak Windows tidak tahu lewat mana
+        return h.split('%').next()?.parse::<std::net::Ipv6Addr>().ok().map(|_| h.into());
+    }
+    let h = rest.split([':', '/']).next()?;
     h.parse::<std::net::Ipv4Addr>().ok().map(|x| x.to_string())
 }
 
@@ -175,7 +211,7 @@ pub fn scan(host: String, setup: Setup, out: Out) -> Arc<AtomicBool> {
 }
 
 /// Tulis lengkap di sebelahnya dulu, baru ganti: berkas lama tetap utuh kalau disk penuh atau tercabut.
-fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
@@ -393,6 +429,14 @@ fn paper(p: &Printer, out: &Out, cancel: &AtomicBool, answer: &Receiver<bool>) -
     !cancel.load(Relaxed)
 }
 
+/// Memutus kiriman saat cetakan ditinggalkan, supaya sisanya tidak tercetak belakangan.
+struct Hang(Arc<AtomicBool>);
+impl Drop for Hang {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
 /// Kirim sisi-sisi pertama yang muat dalam satu kiriman; hasilnya berapa sisi, None = dibatalkan.
 fn job(o: &Order, doc: &Stack, sides: &[&Side], back: bool, (done, all): (usize, usize), out: &Out, cancel: &AtomicBool) -> Result<Option<usize>, String> {
     let mut data = raster::SYNC.to_vec();
@@ -425,8 +469,10 @@ fn job(o: &Order, doc: &Stack, sides: &[&Side], back: bool, (done, all): (usize,
     let id = o.printer.create(&t)?;
     let (tx, sent) = channel();
     let p = o.printer.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let _hang = Hang(stop.clone());
     thread::spawn(move || {
-        let _ = tx.send(p.document(id, &data));
+        let _ = tx.send(p.document(id, &data, &stop));
     });
     let all: Side = sides.iter().flat_map(|s| s.iter().copied()).collect();
     out.send(Msg::Progress(tf!("Printing {}", "Mencetak {}"; named(&all))));
@@ -481,21 +527,27 @@ fn spool_to(to: Option<&Path>, o: &Order, doc: &Stack, sides: &[&Side], back: bo
     let t = Ticket { name: &name, media: &o.look.media, kind: o.kind.as_deref(), quality: o.quality, gray: o.gray };
     let Some(d) = winprint::Doc::start(o.printer.queue().unwrap_or_default(), &t, to)? else { return Ok(None) };
     let dpi = d.dpi();
-    let mut last: Option<(&Side, RgbImage)> = None;
+    /// Gambar yang disimpan untuk salinan berikutnya, sekitar empat halaman A4
+    const KEEP: usize = 420 << 20;
+    let mut kept: Vec<(&Side, RgbImage)> = vec![];
     for (i, s) in sides.iter().copied().enumerate() {
         if cancel.load(Relaxed) {
             return Ok(None);
         }
         out.send(Msg::Progress(tf!("Preparing {} ({} of {all})", "Menyiapkan {} ({} dari {all})"; named(s), done + i + 1)));
         // salinan berikutnya dari sisi yang sama tidak digambar ulang
-        let img = match last.take() {
-            Some((x, img)) if x == s => img,
-            _ => doc.compose(s, back, &o.look, dpi)?,
+        let old = kept.iter().position(|k| k.0 == s);
+        let img = match old {
+            Some(k) => kept.swap_remove(k).1,
+            None => doc.compose(s, back, &o.look, dpi)?,
         };
         d.page(&img, dpi, o.gray)?;
-        last = Some((s, img));
+        // yang sudah tersimpan tidak digeser: urutannya berputar, jadi yang terlama justru dipakai duluan
+        if sides[i + 1..].contains(&s) && kept.iter().map(|k| k.1.len()).sum::<usize>() + img.len() <= KEEP {
+            kept.push((s, img));
+        }
     }
-    drop(last);
+    drop(kept);
     if cancel.load(Relaxed) {
         return Ok(None);
     }
@@ -569,15 +621,25 @@ mod tests {
     #[test]
     #[ignore]
     fn cari_printer_asli() {
-        let f = known();
-        println!("{f:?}");
-        assert!(!f.is_empty());
+        let last = std::env::var("FITPRINT_HOST").expect("isi FITPRINT_HOST dengan alamat apa pun di jaringan printer");
+        let (a, start) = (known(), Instant::now());
+        let b = nearby(&last);
+        println!("{a:?}\n{b:?} {:?}", start.elapsed());
+        assert!(!b.is_empty());
+    }
+
+    #[test]
+    fn hanya_jaringan_rumah_yang_dicari() {
+        for ip in ["", "8.8.8.8", "fe80::1", "windows:HP"] {
+            assert!(nearby(ip).is_empty(), "{ip}");
+        }
     }
 
     #[test]
     fn alamat_dari_windows() {
         assert_eq!(host_of("http://192.168.1.25:3911/").as_deref(), Some("192.168.1.25"));
-        assert_eq!(host_of("http://[fe80::1]:3911/"), None);
+        assert_eq!(host_of("http://[fe80::1%11]:3911/").as_deref(), Some("fe80::1%11"));
+        assert_eq!(host_of("http://[bukan]:3911/"), None);
         assert_eq!(host_of("USB"), None);
     }
 
@@ -791,12 +853,14 @@ mod tests {
         let _ = std::fs::remove_file(png);
     }
 
-    /// MEMAKAI KERTAS: satu lembar A4 berwarna. FITPRINT_PRINTER = nama printer di Windows, FITPRINT_FILE = berkasnya.
+    /// MEMAKAI KERTAS: satu lembar A4 berwarna. FITPRINT_PRINTER = alamat IP atau nama printer di Windows, FITPRINT_FILE = berkasnya.
     #[test]
     #[ignore]
     fn cetak_satu_lembar_di_kertas() {
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("isi {k}"));
-        let printer = Printer { host: format!("{}{}", winprint::PREFIX, env("FITPRINT_PRINTER")) };
+        let to = env("FITPRINT_PRINTER");
+        let host = if to.parse::<std::net::Ipv4Addr>().is_ok() { to } else { format!("{}{to}", winprint::PREFIX) };
+        let printer = Printer { host };
         let look = Look { media: Media::known("iso_a4_210x297mm").unwrap(), margins: printer.caps().unwrap().margins, scale: Scale::Actual, layout: Layout::One };
         let sheets = vec![Sheet { front: vec![Some(0)], back: None }];
         let o = Order { printer, sources: vec![Source::File(env("FITPRINT_FILE").into())], sheets, look, kind: None, quality: 4, dpi: 600, gray: false };
@@ -817,6 +881,30 @@ mod tests {
         let r = run(&o, &Out(tx, Default::default()), &AtomicBool::new(false), &answer);
         log.join().unwrap();
         assert_eq!(r, Ok(true));
+    }
+
+    /// Printer menerima sambungan tetapi diam, misalnya kertasnya habis: kirimannya harus putus saat cetakan ditinggalkan.
+    #[test]
+    fn kiriman_putus_saat_ditinggalkan() {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.48:631").unwrap();
+        let p = Printer { host: "127.0.0.48".into() };
+        // kecil: semua terkirim, menunggu jawaban. besar: tertahan di tengah pengiriman
+        for size in [1000, 64 << 20] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let hang = Hang(stop.clone());
+            let (tx, rx) = channel();
+            let p = p.clone();
+            thread::spawn(move || tx.send(p.document(1, &vec![7; size], &stop)));
+            let (mut s, _) = l.accept().unwrap();
+            assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "masih menunggu printer");
+            drop(hang);
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut got = vec![];
+            let end = s.read_to_end(&mut got);
+            assert!(end.is_ok() && (size == 1000 || got.len() < size), "{size}: {end:?} {}", got.len());
+        }
     }
 
     #[test]

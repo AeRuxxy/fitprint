@@ -55,7 +55,8 @@ Hanya warna tombol dan ubin yang memudar sekitar 0,12 detik saat disentuh, supay
 ## Perilaku
 
 - Status tidak boleh basi. "Siap" berarti printer baru saja menjawab.
-- Printer yang terpasang di Windows ada di daftar yang sama dengan printer Wi-Fi, di bawah judulnya sendiri. Untuk printer itu "Siap" berarti Windows tidak menandainya offline.
+- Printer yang terpasang di Windows ada di daftar yang sama dengan printer Wi-Fi, di bawah judulnya sendiri. Untuk printer itu "Siap" berarti Windows tidak menandainya offline; tanda offline hanya peringatan karena bisa keliru.
+- Printer yang tidak ditemukan dicoba lagi sendiri tiap menit.
 - Isi terpotong diperiksa di semua halaman yang akan dicetak, bukan hanya yang terlihat.
 - Pratinjau sama dengan cetakan, termasuk mode hitam-putih.
 - Rapikan mengubah hasil pindai, jadi aslinya selalu disimpan dan bisa dikembalikan per halaman.
