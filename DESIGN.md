@@ -16,6 +16,8 @@ Fotokopi tidak pernah langsung mencetak: pindaiannya diperiksa dulu, lalu pratin
 
 Layar pindai memakai susunan yang sama: setelan di kiri, halaman di tengah, tombol di bawah. Tombol Pindai halaman selalu paling kanan karena ditekan berulang kali, jadi tempatnya tidak boleh pindah saat tombol Simpan muncul. Halaman yang belum disimpan tetap ada saat kembali ke menu, dan menutup jendela bertanya dulu.
 
+Selagi memindai, kertas terisi dari atas sesuai data yang benar-benar sudah diterima, dengan garis aksen di batasnya dan persen di bawah. Persennya tidak pernah dikira-kira; sebelum ada data hanya tanda sedang bekerja.
+
 Pengguna: mahasiswa yang mencetak bahan kuliah di printer rumahan dengan kertas selain A4. Rasanya seperti meja gambar yang rapi: tenang, teliti, dan mudah dibaca, dengan wajah sendiri. Intensitas: ENERGY 2, RHYTHM 2, MOTION 1.
 
 ## Ciri khas
@@ -50,7 +52,7 @@ Tanda sudut di kiri atas kertas kosong dan di gambar menu berarti "rapatkan kert
 
 ## Gerak
 
-Hanya warna tombol dan ubin yang memudar sekitar 0,12 detik saat disentuh, supaya terasa menanggapi. Tidak ada yang berpindah, jadi setelan kurangi gerakan Windows (yang tidak dibaca egui) tidak perlu dibedakan. Satu-satunya yang berputar adalah tanda sedang bekerja.
+Hanya warna tombol dan ubin yang memudar sekitar 0,12 detik saat disentuh, supaya terasa menanggapi. Tidak ada yang berpindah (garis pindai mengikuti data, bukan animasi), jadi setelan kurangi gerakan Windows (yang tidak dibaca egui) tidak perlu dibedakan. Satu-satunya yang berputar adalah tanda sedang bekerja.
 
 ## Perilaku
 

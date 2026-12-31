@@ -1,7 +1,10 @@
 //! Bersihkan hasil pindai: luruskan kemiringan kecil dan putihkan latar kertas.
 use crate::lang::tf;
 use crate::scan::{median, Page};
-use image::{codecs::jpeg::JpegEncoder, DynamicImage, ExtendedColorType, ImageFormat};
+use image::{
+    codecs::jpeg::{JpegEncoder, PixelDensity},
+    DynamicImage, ExtendedColorType, ImageFormat,
+};
 use std::sync::Arc;
 
 /// Di atas ini gambarnya terlalu besar untuk disalin
@@ -59,8 +62,9 @@ pub fn clean(p: &Page) -> Result<Option<Page>, String> {
     }
     let mut jpeg = vec![];
     let kind = if img.n == 1 { ExtendedColorType::L8 } else { ExtendedColorType::Rgb8 };
-    JpegEncoder::new_with_quality(&mut jpeg, 92)
-        .encode(&img.v, img.w as u32, img.h as u32, kind)
+    let mut e = JpegEncoder::new_with_quality(&mut jpeg, 92);
+    e.set_pixel_density(PixelDensity::dpi(p.dpi as u16));
+    e.encode(&img.v, img.w as u32, img.h as u32, kind)
         .map_err(|e| tf!("The scan couldn't be cleaned. Scan this page again. ({e})", "Hasil pindai tidak bisa dibersihkan. Pindai ulang halaman ini. ({e})"))?;
     Ok(Some(Page { jpeg: Arc::new(jpeg), px: (img.w as u32, img.h as u32), edge: None, whole: false, ..p.clone() }))
 }

@@ -21,7 +21,9 @@ FitPrint was called CetakPas up to version 0.3.0. Your saved settings carry over
 - **Two-sided printing by hand,** guided sheet by sheet.
 - **Paper presets:** save up to four combinations of paper size, type and quality, and switch with one press.
 - **Photocopy:** scan paper, check the preview, then print copies.
-- **Scan to PDF** from the scanner glass: combine several pages into one file, and rotate, rescan or delete pages before saving.
+- **Scan to PDF, JPG or PNG** from the scanner glass: combine several pages into one PDF, or save one picture per page. Rotate, rescan or delete pages before saving.
+- **Live scan view:** the page appears from top to bottom while the scanner works, so you can cancel early if it's crooked.
+- **Split photos:** put several photos on the glass and turn them into separate pages with one press.
 - **Auto crop:** finds the paper edges on the glass and crops the rest. You can restore the full scan for any page.
 - **Clean up:** straightens tilted pages and whitens gray paper. The original scan is kept, so you can switch it off for any page.
 - **Text search:** printed words in your scans can be found and copied in the PDF. Windows does the reading on your computer.
@@ -72,11 +74,12 @@ To save paper, choose 2, 4 or **Booklet** under **Per side**. Booklets use both 
 
 ## Scanning
 
-1. In the menu, choose **Scan to PDF**.
+1. In the menu, choose **Scan**.
 2. Place the paper face down on the glass, lined up with the marked corner of the scanner.
 3. Leave **Paper on the glass** on **Auto**, or choose A4, B5 or A5. Choose the color and resolution (150 to 1200 dpi), then press **Scan page 1**. Repeat for more pages.
-4. If **Clean up** changed something it shouldn't have, such as a photo, turn it off for that page. If the crop isn't right, choose **Full** under **Edges** (shown when **Clean up** is off). Cropping only hides the area outside the paper; the full image stays inside the PDF.
-5. Press **Save to PDF** (the button also shows the number of pages), then choose a name and folder. With **Text search** on, saving takes a few seconds longer per page.
+4. If **Clean up** changed something it shouldn't have, such as a photo, turn it off for that page. If the crop isn't right, choose **Full** under **Edges**. That shows the whole scan without **Clean up**; **Cropped** brings the cleaned page back. Cropping only hides the area outside the paper; the full image stays inside the PDF.
+5. For several photos on the glass, leave a gap between them, then press **Split into 3 photos** (the number follows what was found). The button only appears when separate photos are found, and it doesn't straighten tilted ones.
+6. Choose PDF, JPG or PNG next to the save button (it also shows the number of pages), then press it and choose a name and folder. With JPG or PNG, several pages become `Scan-1.jpg`, `Scan-2.jpg` and so on. For PDFs with **Text search** on, saving takes a few seconds longer per page.
 
 Text search uses the text recognition languages installed in Windows. Indonesian isn't one of them, but the English one reads Indonesian print well. Numbers joined to letters are its weak spot, and it doesn't read handwriting reliably. Clean up works up to 600 dpi.
 

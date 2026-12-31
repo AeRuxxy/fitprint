@@ -5,13 +5,16 @@ use crate::{
     ocr::Word,
     worker::PREVIEW_DPI,
 };
-use image::{codecs::jpeg::JpegEncoder, imageops, ImageFormat, RgbImage};
+use image::{
+    codecs::jpeg::{JpegEncoder, PixelDensity},
+    imageops, DynamicImage, ImageFormat, RgbImage,
+};
 use std::{
     io,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{channel, RecvTimeoutError},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -74,13 +77,98 @@ impl Page {
 
     /// Gambar kecil untuk layar, belum diputar
     pub fn preview(&self) -> Res<RgbImage> {
-        let img = decode(&self.jpeg)?;
-        if self.dpi <= PREVIEW_DPI {
-            return Ok(img);
-        }
-        let small = |p: u32| (p * PREVIEW_DPI / self.dpi).max(1);
-        Ok(imageops::thumbnail(&img, small(img.width()), small(img.height())))
+        Ok(shrink(decode(&self.jpeg)?, self.dpi))
     }
+}
+
+fn shrink(img: RgbImage, dpi: u32) -> RgbImage {
+    if dpi <= PREVIEW_DPI {
+        return img;
+    }
+    let small = |p: u32| (p * PREVIEW_DPI / dpi).max(1);
+    imageops::thumbnail(&img, small(img.width()), small(img.height()))
+}
+
+/// Bagian halaman yang sudah diterima selagi scanner masih bekerja.
+pub struct Live {
+    pub look: RgbImage,
+    /// Bagian tinggi halaman yang sudah ada, 0 sampai 1
+    pub done: f32,
+    /// Ukuran seluruh wilayah pindai, mm
+    pub size: (f32, f32),
+}
+
+/// Gambar dari JPEG yang belum selesai. Dekoder mengisi sisanya dengan abu-abu 128.
+fn partial(jpeg: &[u8], dpi: u32, gray: bool) -> Option<Live> {
+    let img = image::load_from_memory_with_format(jpeg, ImageFormat::Jpeg).ok()?.into_rgb8();
+    let (w, h) = img.dimensions();
+    let last = img.as_raw().chunks_exact(w as usize * 3).rposition(|r| r.iter().any(|v| *v != 128))?;
+    // deret blok terakhir (paling tinggi 16 piksel) biasanya baru terisi sebagian
+    let rows = last as u64 / 16 * 16;
+    let small = shrink(img, dpi);
+    let (sw, sh) = small.dimensions();
+    let keep = (rows * sh as u64 / h as u64) as u32;
+    if keep == 0 {
+        return None;
+    }
+    let mut v = small.into_raw();
+    v.truncate((sw * keep * 3) as usize);
+    let look = RgbImage::from_raw(sw, keep, v)?;
+    let look = if gray { DynamicImage::ImageRgb8(look).grayscale().into_rgb8() } else { look };
+    let mm = |p: u32| p as f32 / dpi as f32 * 25.4;
+    Some(Live { look, done: keep as f32 / sh as f32, size: (mm(w), mm(h)) })
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Format {
+    Pdf,
+    Jpg,
+    Png,
+}
+
+impl Format {
+    pub const ALL: [Format; 3] = [Format::Pdf, Format::Jpg, Format::Png];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Pdf => "PDF",
+            Format::Jpg => "JPG",
+            Format::Png => "PNG",
+        }
+    }
+    pub fn ext(self) -> &'static str {
+        match self {
+            Format::Pdf => "pdf",
+            Format::Jpg => "jpg",
+            Format::Png => "png",
+        }
+    }
+}
+
+/// Isi berkas gambar satu halaman, sudah dipotong dan diputar.
+pub fn picture(p: &Page, png: bool) -> Res<Vec<u8>> {
+    let [x, y, w, h] = p.crop();
+    if !png && p.turn % 4 == 0 && [x, y, w, h] == [0, 0, p.px.0, p.px.1] {
+        return Ok(p.jpeg.to_vec());
+    }
+    let img = imageops::crop_imm(&decode(&p.jpeg)?, x, y, w, h).to_image();
+    let img = DynamicImage::ImageRgb8(match p.turn % 4 {
+        1 => imageops::rotate90(&img),
+        2 => imageops::rotate180(&img),
+        3 => imageops::rotate270(&img),
+        _ => img,
+    });
+    let img = if p.gray { DynamicImage::ImageLuma8(img.into_luma8()) } else { img };
+    let mut out = vec![];
+    let r = if png {
+        img.write_to(&mut io::Cursor::new(&mut out), ImageFormat::Png)
+    } else {
+        let mut e = JpegEncoder::new_with_quality(&mut out, 92);
+        e.set_pixel_density(PixelDensity::dpi(p.dpi as u16));
+        e.encode_image(&img)
+    };
+    r.map_err(|e| tf!("The picture couldn't be made. ({e})", "Gambarnya tidak bisa dibuat. ({e})"))?;
+    Ok(out)
 }
 
 pub struct Scanner {
@@ -88,8 +176,8 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    /// Pindai satu halaman. Ok(None) = dibatalkan pengguna.
-    pub fn page(&self, s: &Setup, cancel: &AtomicBool) -> Res<Option<Page>> {
+    /// Pindai satu halaman. Ok(None) = dibatalkan pengguna. `live` menerima gambar sementaranya.
+    pub fn page(&self, s: &Setup, cancel: &AtomicBool, live: &mut dyn FnMut(Live)) -> Res<Option<Page>> {
         let caps = self.send("GET", "/eSCL/ScannerCapabilities", "")?;
         let xml = String::from_utf8_lossy(&caps.body);
         match caps.status {
@@ -133,7 +221,7 @@ impl Scanner {
             n => return Err(tf!("The scanner rejected the request (HTTP {n}). Turn the printer off and on, then try again.", "Scanner menolak permintaan (HTTP {n}). Matikan lalu nyalakan printer, kemudian coba lagi.")),
         }
         let job = made.location.as_deref().and_then(job_path).ok_or(tr("The scanner sent an unknown reply. Turn the printer off and on, then try again.", "Scanner memberi jawaban yang tidak dikenal. Matikan lalu nyalakan printer, kemudian coba lagi."))?;
-        let page = self.fetch(&job, dpi, cancel);
+        let page = self.fetch(&job, dpi, cancel, &mut |jpeg| partial(jpeg, dpi, s.gray).into_iter().for_each(&mut *live));
         if !matches!(page, Ok(Some(_))) {
             // supaya scanner tidak tertinggal sibuk; job yang sudah selesai menjawab 404
             for _ in 0..5 {
@@ -149,12 +237,14 @@ impl Scanner {
         }
     }
 
-    fn fetch(&self, job: &str, dpi: u32, cancel: &AtomicBool) -> Res<Option<Page>> {
+    fn fetch(&self, job: &str, dpi: u32, cancel: &AtomicBool, live: &mut dyn FnMut(&[u8])) -> Res<Option<Page>> {
         let (tx, rx) = channel();
         let (host, next) = (self.host.clone(), format!("{job}/NextDocument"));
+        let got = Arc::new(Mutex::new(vec![]));
+        let sink = got.clone();
         thread::spawn(move || {
             loop {
-                let r = request(&host, "GET", &next, "", LIMIT);
+                let r = request(&host, "GET", &next, "", LIMIT, &mut |b| sink.lock().unwrap().extend_from_slice(b));
                 let busy = matches!(&r, Ok(r) if r.status == 503);
                 // kirim gagal = tidak ada lagi yang menunggu, berhenti mencoba
                 if tx.send(r).is_err() || !busy {
@@ -164,6 +254,7 @@ impl Scanner {
             }
         });
         let start = Instant::now();
+        let (mut shown, mut due) = (0, start);
         loop {
             if cancel.load(Relaxed) {
                 return Ok(None);
@@ -173,7 +264,17 @@ impl Scanner {
             }
             let r = match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(r) => r.map_err(|e| self.lost(e))?,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    let part = Some(got.lock().unwrap()).filter(|g| now >= due && g.len() > shown).map(|g| g.clone());
+                    if let Some(part) = part {
+                        shown = part.len();
+                        live(&part);
+                        // shortcut: seluruh potongan didekode ulang, paling banyak 10% waktu; ganti ke dekoder bertahap kalau 1200 dpi terasa berat
+                        due = Instant::now() + now.elapsed() * 9;
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return Err(tr("Scanning stopped. Scan this page again.", "Pemindaian terhenti. Pindai ulang halaman ini.").into()),
             };
             match r.status {
@@ -189,7 +290,7 @@ impl Scanner {
     }
 
     fn send(&self, method: &str, path: &str, body: &str) -> Res<Reply> {
-        request(&self.host, method, path, body, QUICK).map_err(|e| self.lost(e))
+        request(&self.host, method, path, body, QUICK, &mut |_| ()).map_err(|e| self.lost(e))
     }
 
     fn lost(&self, e: io::Error) -> String {
@@ -197,11 +298,11 @@ impl Scanner {
     }
 }
 
-fn request(host: &str, method: &str, path: &str, body: &str, limit: Duration) -> io::Result<Reply> {
+fn request(host: &str, method: &str, path: &str, body: &str, limit: Duration, seen: &mut dyn FnMut(&[u8])) -> io::Result<Reply> {
     // "host:port" hanya dipakai server tiruan di uji
     let (host, port) = host.split_once(':').and_then(|(h, p)| Some((h, p.parse().ok()?))).unwrap_or((host, 80));
     let kind = (!body.is_empty()).then_some("text/xml");
-    http(&Request { host, port, method, path, kind, body: body.as_bytes(), tail: &[], max: 256 << 20 }, Some(limit))
+    http(&Request { host, port, method, path, kind, body: body.as_bytes(), tail: &[], max: 256 << 20 }, Some(limit), seen)
 }
 
 /// Semua angka yang menjadi isi elemen bernama `tag`, apa pun awalan namespace-nya.
@@ -250,7 +351,7 @@ fn sof(j: &[u8]) -> Option<(u32, u32, u8)> {
 
 pub(crate) fn decode(jpeg: &[u8]) -> Res<RgbImage> {
     let img = image::load_from_memory_with_format(jpeg, ImageFormat::Jpeg);
-    Ok(img.map_err(|e| tf!("The scan can't be read. Scan this page again. ({e})", "Hasil pindai tidak bisa dibaca. Pindai ulang halaman ini. ({e})"))?.to_rgb8())
+    Ok(img.map_err(|e| tf!("The scan can't be read. Scan this page again. ({e})", "Hasil pindai tidak bisa dibaca. Pindai ulang halaman ini. ({e})"))?.into_rgb8())
 }
 
 /// Cari kertas (mode auto), buang pita ujung kaca, dan jadikan abu-abu bila diminta.
@@ -268,7 +369,9 @@ fn finish(mut p: Page, s: &Setup, reach: (bool, bool)) -> Res<Page> {
         // kertasnya tidak diputihkan di sini: itu tugas clean.rs, yang menyimpan aslinya
         let gray = imageops::grayscale(&img);
         let mut jpeg = vec![];
-        JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&gray).map_err(|e| tf!("The scan couldn't be converted to gray. Scan this page again. ({e})", "Hasil pindai tidak bisa dijadikan abu-abu. Pindai ulang halaman ini. ({e})"))?;
+        let mut e = JpegEncoder::new_with_quality(&mut jpeg, 90);
+        e.set_pixel_density(PixelDensity::dpi(p.dpi as u16));
+        e.encode_image(&gray).map_err(|e| tf!("The scan couldn't be converted to gray. Scan this page again. ({e})", "Hasil pindai tidak bisa dijadikan abu-abu. Pindai ulang halaman ini. ({e})"))?;
         (p.jpeg, p.gray) = (Arc::new(jpeg), true);
     }
     Ok(p)
@@ -299,14 +402,38 @@ fn band(img: &RgbImage, dpi: u32) -> (u32, u32) {
     (right, bottom)
 }
 
-/// Kertas di atas kaca: x, y, lebar, tinggi (piksel). Dibandingkan dengan warna tutup scanner di pojok kanan bawah.
-fn paper(img: &RgbImage, dpi: u32) -> Option<[u32; 4]> {
-    let mm = dpi as f32 / 25.4;
-    let to_px = |v: f32| (v * mm).round() as u32;
+/// Jumlah blok, x0, y0, x1, y1 (blok, termasuk ujungnya)
+type Blob = (usize, usize, usize, usize, usize);
+
+/// Benda di atas kaca, dalam kisi blok 1 mm
+struct Blobs {
+    /// Sisi blok, piksel
+    b: u32,
+    nx: usize,
+    ny: usize,
+    /// Ukuran gambar tanpa pita ujung kaca
+    uw: u32,
+    uh: u32,
+    /// Blok yang warnanya beda dari tutup
+    all: Vec<bool>,
+    list: Vec<Blob>,
+}
+
+impl Blobs {
+    /// Kotak blok menjadi kiri, atas, kanan, bawah (piksel). Menyentuh blok terluar = sampai ke tepi.
+    fn edges(&self, (_, x0, y0, x1, y1): Blob) -> [u32; 4] {
+        let lo = |i: usize| if i <= 1 { 0 } else { i as u32 * self.b };
+        let hi = |i: usize, count: usize, end: u32| if i + 2 >= count { end } else { (i as u32 + 1) * self.b };
+        [lo(x0), lo(y0), hi(x1, self.nx, self.uw), hi(y1, self.ny, self.uh)]
+    }
+}
+
+/// Dibandingkan dengan warna tutup scanner di pojok kanan bawah.
+fn blobs(img: &RgbImage, dpi: u32) -> Option<Blobs> {
     let (right, bottom) = band(img, dpi);
     let (uw, uh) = (img.width() - right, img.height() - bottom);
     // blok 1 mm; blok terluar tidak dinilai karena bayangan tepi kaca
-    let b = to_px(1.0).max(1);
+    let b = ((dpi as f32 / 25.4).round() as u32).max(1);
     let (nx, ny) = ((uw / b) as usize, (uh / b) as usize);
     if nx < 8 || ny < 8 {
         return None;
@@ -333,8 +460,8 @@ fn paper(img: &RgbImage, dpi: u32) -> Option<[u32; 4]> {
     let inner = |x: usize, y: usize| x > 0 && y > 0 && x < nx - 1 && y < ny - 1;
     let all: Vec<bool> = (0..nx * ny).map(|i| inner(i % nx, i / nx) && (0..3).any(|c| blocks[i][c].abs_diff(lid[c]) >= 4)).collect();
     let mut mask = all.clone();
-    // komponen 4-arah terbesar: (jumlah blok, x0, y0, x1, y1); debu dan bintik terpisah kalah
-    let mut best = (0, 0, 0, 0, 0);
+    // komponen 4-arah
+    let mut list = vec![];
     let mut stack = vec![];
     for start in 0..nx * ny {
         if !std::mem::take(&mut mask[start]) {
@@ -352,21 +479,68 @@ fn paper(img: &RgbImage, dpi: u32) -> Option<[u32; 4]> {
                 }
             }
         }
-        if c.0 > best.0 {
-            best = c;
+        list.push(c);
+    }
+    Some(Blobs { b, nx, ny, uw, uh, all, list })
+}
+
+/// Foto-foto terpisah di atas kaca: x, y, lebar, tinggi dalam piksel gambar asli `px`, urut baca.
+/// Kosong kalau tidak ada paling sedikit dua. `look` = gambar kecilnya, `dpi` ketajaman gambar kecil itu.
+pub fn photos(look: &RgbImage, dpi: u32, px: (u32, u32)) -> Vec<[u32; 4]> {
+    let Some(g) = blobs(look, dpi) else { return vec![] };
+    let mm = |blocks: usize| blocks as f32 * g.b as f32 / dpi as f32 * 25.4;
+    let mut v: Vec<Blob> = g.list.iter().copied().filter(|c| c.0 as f32 * mm(1).powi(2) >= 100.0).collect();
+    // kotak yang bertumpuk = satu foto yang terputus oleh bagian seputih tutup
+    let mut i = 0;
+    while i < v.len() {
+        let a = v[i];
+        match (i + 1..v.len()).find(|j| a.1 <= v[*j].3 && v[*j].1 <= a.3 && a.2 <= v[*j].4 && v[*j].2 <= a.4) {
+            Some(j) => {
+                let o = v.swap_remove(j);
+                v[i] = (a.0 + o.0, a.1.min(o.1), a.2.min(o.2), a.3.max(o.3), a.4.max(o.4));
+                i = 0;
+            }
+            None => i += 1,
         }
     }
+    // tulisan di kertas seputih tutup tidak padat, jadi tidak dikira foto
+    v.retain(|&(n, x0, y0, x1, y1)| {
+        let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+        mm(w) >= 15.0 && mm(h) >= 15.0 && n * 2 >= w * h
+    });
+    if v.len() < 2 {
+        return vec![];
+    }
+    v.sort_by_key(|c| ((mm(c.2) / 30.0) as u32, c.1));
+    let (kx, ky) = (px.0 as f32 / look.width() as f32, px.1 as f32 / look.height() as f32);
+    v.into_iter()
+        .map(|c| {
+            let [l, t, r, d] = g.edges(c);
+            // blok tepi bisa setengahnya tutup; masuk setengah blok supaya tidak ada garis putih
+            let (in_lo, in_hi) = (|v: u32| if v > 0 { v + g.b / 2 } else { 0 }, |v: u32, end: u32| if v < end { v - g.b / 2 } else { v });
+            let (l, t, r, d) = (in_lo(l), in_lo(t), in_hi(r, g.uw), in_hi(d, g.uh));
+            let (l, t, r, d) = ((l as f32 * kx) as u32, (t as f32 * ky) as u32, (r as f32 * kx) as u32, (d as f32 * ky) as u32);
+            [l, t, r.min(px.0) - l, d.min(px.1) - t]
+        })
+        .collect()
+}
+
+/// Kertas di atas kaca: x, y, lebar, tinggi (piksel).
+fn paper(img: &RgbImage, dpi: u32) -> Option<[u32; 4]> {
+    let mm = dpi as f32 / 25.4;
+    let to_px = |v: f32| (v * mm).round() as u32;
+    let g = blobs(img, dpi)?;
+    // benda terbesar; debu dan bintik terpisah kalah
+    let best = g.list.iter().copied().fold((0, 0, 0, 0, 0), |a, c| if c.0 > a.0 { c } else { a });
     let (n, x0, y0, x1, y1) = best;
+    let [l, t, r, d] = g.edges(best);
+    let Blobs { b, nx, ny, uw, uh, all, .. } = g;
     let area = |n: usize| n as f32 * (b as f32 / mm).powi(2);
     // isi lain di luar kotak: foto di halaman seputih tutup, atau dua kertas; memotong akan membuang sebagian
     let outside = (0..nx * ny).filter(|i| all[*i] && !((x0..=x1).contains(&(i % nx)) && (y0..=y1).contains(&(i / nx)))).count();
     if area(n) < 300.0 || area(outside) > 30.0 || (n as f32) < 0.6 * ((x1 - x0 + 1) * (y1 - y0 + 1)) as f32 {
         return None;
     }
-    // menyentuh blok terluar = kertas sampai ke tepi
-    let lo = |i: usize| if i <= 1 { 0 } else { i as u32 * b };
-    let hi = |i: usize, count: usize, end: u32| if i + 2 >= count { end } else { (i as u32 + 1) * b };
-    let (l, t, r, d) = (lo(x0), lo(y0), hi(x1, nx, uw), hi(y1, ny, uh));
     let (w, h) = ((r - l) as f32 / mm, (d - t) as f32 / mm);
     for (a, c) in [(210.0, 297.0), (182.0, 257.0), (148.0, 210.0)] {
         for (pw, ph) in [(a, c), (c, a)] {
@@ -483,10 +657,12 @@ pub fn pdf(pages: &[Page], text: &[Vec<Word>]) -> Vec<u8> {
         let pt = |px: u32| px as f64 * 72.0 / p.dpi as f64;
         let [x, y, cw, ch] = p.crop();
         let (w, h) = (pt(cw), pt(ch));
+        // foto yang dipisah memakai gambar yang sama; disimpan sekali saja
+        let first = pages.iter().position(|o| Arc::ptr_eq(&o.jpeg, &p.jpeg)).unwrap_or(i);
         let page = format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.4} {h:.4}] /Rotate {} /Resources << /XObject << /Im0 {} 0 R >>{fonts} >> /Contents {} 0 R >>",
             (p.turn % 4) as u32 * 90,
-            n + 2,
+            5 + first * 3,
             n + 1,
         );
         object(&mut out, &mut at, &page, None);
@@ -497,6 +673,11 @@ pub fn pdf(pages: &[Page], text: &[Vec<Word>]) -> Vec<u8> {
             draw.extend(text_layer(words, p.turn, p.dpi, w, h));
         }
         object(&mut out, &mut at, &format!("<< /Length {} >>", draw.len()), Some(&draw));
+        if first < i {
+            // nomor objeknya tetap terisi supaya penomoran halaman lain tidak bergeser
+            object(&mut out, &mut at, "null", None);
+            continue;
+        }
         let image = format!(
             "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>",
             p.px.0,
@@ -547,6 +728,11 @@ mod tests {
 
     /// Scanner tiruan. `post` = status untuk job baru; `stuck` = NextDocument tidak pernah menjawab.
     fn fake(post: u16, stuck: bool) -> (Scanner, Arc<Mutex<Vec<String>>>) {
+        fake_with(post, stuck, false)
+    }
+
+    /// `slow` = halaman yang lebih besar, dikirim sedikit-sedikit seperti scanner asli.
+    fn fake_with(post: u16, stuck: bool, slow: bool) -> (Scanner, Arc<Mutex<Vec<String>>>) {
         let l = TcpListener::bind("127.0.0.48:0").unwrap();
         let scanner = Scanner { host: l.local_addr().unwrap().to_string() };
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -589,13 +775,18 @@ mod tests {
                     } else if asked == 1 {
                         empty(503)
                     } else {
-                        let j = jpeg(40, 60, true);
+                        let j = if slow { jpeg(400, 600, true) } else { jpeg(40, 60, true) };
                         let mut r = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", j.len()).into_bytes();
                         r.extend(j);
                         r.extend(b"\r\n0\r\n\r\n");
                         r
                     };
-                    let _ = s.write_all(&reply);
+                    for part in reply.chunks(if slow { 600 } else { usize::MAX }) {
+                        let _ = s.write_all(part);
+                        if slow && reply.len() > 1000 {
+                            thread::sleep(Duration::from_millis(250));
+                        }
+                    }
                 });
             }
         });
@@ -605,7 +796,7 @@ mod tests {
     #[test]
     fn pindai_setelah_scanner_sempat_sibuk() {
         let (s, log) = fake(201, false);
-        let p = s.page(&SETUP, &AtomicBool::new(false)).unwrap().unwrap();
+        let p = s.page(&SETUP, &AtomicBool::new(false), &mut |_| ()).unwrap().unwrap();
         assert_eq!((p.px, p.dpi, p.gray, p.turn), ((40, 60), 150, true, 0));
         let log = log.lock().unwrap();
         assert!(log[1].contains("<pwg:Width>2000</pwg:Width><pwg:Height>3508</pwg:Height>") && log[1].contains("Content-Type: text/xml\r\n"));
@@ -614,9 +805,98 @@ mod tests {
     }
 
     #[test]
+    fn gambar_sementara_terisi_dari_atas() {
+        // 200 dpi, gradasi supaya tidak ada baris yang kebetulan abu-abu 128 polos
+        let img = RgbImage::from_fn(800, 1000, |x, y| Rgb([(x / 4) as u8, (y / 4) as u8, 40]));
+        let mut j = vec![];
+        JpegEncoder::new_with_quality(&mut j, 90).encode_image(&img).unwrap();
+        assert!(partial(&j[..100], 200, false).is_none() && partial(b"", 200, false).is_none());
+        let mut before = 0.0;
+        for pct in [30, 60, 90] {
+            let l = partial(&j[..j.len() * pct / 100], 200, false).unwrap();
+            assert!(l.done > before && l.done < 1.0, "{pct}%: {}", l.done);
+            assert_eq!(l.look.width(), 440);
+            assert!((l.size.0 - 101.6).abs() < 0.1 && (l.size.1 - 127.0).abs() < 0.1);
+            // baris terakhir pun sudah gambar asli, bukan isian abu-abu
+            let y = l.look.height() - 1;
+            let want = (y as f32 / 550.0 * 250.0) as u8;
+            assert!(l.look.get_pixel(220, y)[1].abs_diff(want) < 6 && l.look.get_pixel(220, y)[2] < 60, "{pct}%");
+            before = l.done;
+        }
+        let p = partial(&j[..j.len() / 2], 200, true).unwrap();
+        assert!(p.look.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    }
+
+    #[test]
+    fn gambar_sementara_datang_selagi_memindai() {
+        let (s, _) = fake_with(201, false, true);
+        let mut seen = vec![];
+        let p = s.page(&SETUP, &AtomicBool::new(false), &mut |l| seen.push(l.done)).unwrap().unwrap();
+        assert_eq!(p.px, (400, 600));
+        assert!(seen.len() >= 2 && seen.is_sorted() && seen[0] < 0.9, "{seen:?}");
+    }
+
+    #[test]
+    fn gambar_bersama_disimpan_sekali() {
+        let one = Page { jpeg: Arc::new(jpeg(400, 600, true)), px: (400, 600), dpi: 100, gray: true, turn: 0, edge: Some([0, 0, 100, 150]), whole: false, found: true };
+        let pages = [one.clone(), Page { edge: Some([200, 300, 200, 100]), ..one.clone() }, Page { jpeg: Arc::new(jpeg(300, 300, true)), px: (300, 300), edge: None, ..one }];
+        let bytes = pdf(&pages, &[]);
+        assert_eq!(bytes.windows(10).filter(|w| w == b"/DCTDecode").count(), 2);
+        let path = std::env::temp_dir().join(format!("fitprint_bersama_{}.pdf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let d = Doc::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(d.pages(), 3);
+        // hitam hanya di kiri atas gambar: potongan pertama hitam, kedua putih, gambar ketiga hitam di pojoknya
+        for (i, (p, dark)) in pages.iter().zip([true, false, true]).enumerate() {
+            let (w, h) = p.size();
+            let img = d.compose(i, &Media::custom(w, h), [0.0; 4], Scale::Actual, 100).unwrap();
+            assert_eq!(img.get_pixel(20, 20)[0] < 60, dark, "halaman {i}");
+        }
+    }
+
+    #[test]
+    fn foto_dipisah() {
+        let mut img = glass(250, None);
+        let mut put = |x, y, w, h| imageops::replace(&mut img, &RgbImage::from_pixel(w, h, Rgb([80, 120, 60])), x, y);
+        put(650, 118, 300, 400);
+        put(59, 130, 400, 300);
+        put(100, 900, 500, 350);
+        // pas foto 2 x 3 cm
+        put(900, 900, 118, 177);
+        // terlalu kecil untuk foto
+        put(900, 1300, 60, 60);
+        let got = photos(&img, 150, (2550, 3508));
+        assert_eq!(got.len(), 4, "{got:?}");
+        for (g, want) in got.iter().zip([[59, 130, 400, 300], [650, 118, 300, 400], [100, 900, 500, 350], [900, 900, 118, 177]]) {
+            // tiap tepi masuk paling banyak 1 mm = 12 piksel pada 300 dpi, dan tidak pernah keluar dari foto
+            let [x, y, w, h] = want.map(|v| v * 2);
+            let gaps = [g[0] as i32 - x as i32, g[1] as i32 - y as i32, (x + w) as i32 - (g[0] + g[2]) as i32, (y + h) as i32 - (g[1] + g[3]) as i32];
+            assert!(gaps.iter().all(|v| (-1..=13).contains(v)), "{g:?}, harusnya 2 x {want:?}: {gaps:?}");
+        }
+        assert!(photos(&glass(243, Some([40.0, 70.0, 60.0, 100.0, 0.0])), 150, (1275, 1754)).is_empty());
+        assert!(photos(&glass(250, Some([0.0, 0.0, 182.0, 257.0, 0.0])), 150, (1275, 1754)).is_empty(), "tulisan bukan foto");
+        assert!(photos(&glass(250, None), 150, (1275, 1754)).is_empty());
+    }
+
+    #[test]
+    fn gambar_dipotong_dan_diputar() {
+        // kotak hitam di kiri atas; diputar searah jarum jam menjadi kanan atas
+        let page = |turn, edge| Page { jpeg: Arc::new(jpeg(400, 600, true)), px: (400, 600), dpi: 100, gray: true, turn, edge, whole: false, found: false };
+        assert_eq!(picture(&page(0, None), false).unwrap(), *page(0, None).jpeg, "JPEG asli tidak dikodekan ulang");
+        for png in [false, true] {
+            let b = picture(&page(1, Some([0, 0, 200, 300])), png).unwrap();
+            assert_eq!(image::guess_format(&b).unwrap(), if png { ImageFormat::Png } else { ImageFormat::Jpeg });
+            let img = image::load_from_memory(&b).unwrap().into_luma8();
+            assert_eq!(img.dimensions(), (300, 200));
+            assert!(img.get_pixel(290, 10)[0] < 40 && img.get_pixel(10, 10)[0] > 220);
+        }
+    }
+
+    #[test]
     fn scanner_sibuk_diberitahukan() {
         let (s, _) = fake(503, false);
-        let e = s.page(&SETUP, &AtomicBool::new(false)).err().unwrap();
+        let e = s.page(&SETUP, &AtomicBool::new(false), &mut |_| ()).err().unwrap();
         assert!(e.contains("busy"), "{e}");
     }
 
@@ -630,7 +910,7 @@ mod tests {
             c.store(true, Relaxed);
         });
         let start = Instant::now();
-        assert!(matches!(s.page(&SETUP, &cancel), Ok(None)));
+        assert!(matches!(s.page(&SETUP, &cancel, &mut |_| ()), Ok(None)));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(log.lock().unwrap().iter().filter(|x| x.starts_with("DELETE /eSCL/ScanJobs/ab-12 ")).count(), 2);
     }
@@ -749,7 +1029,10 @@ mod tests {
         assert_eq!((sof(&p.jpeg), p.gray, p.px, p.found), (Some((1275, 1754, 1)), true, (1275, 1754), true));
         let level = |p: &Page| decode(&p.jpeg).unwrap().get_pixel(30, 30)[0];
         assert!((240..=246).contains(&level(&p)), "aslinya tidak boleh diputihkan");
-        assert!(level(&crate::clean::clean(&p).unwrap().unwrap()) >= 253);
+        let tidy = crate::clean::clean(&p).unwrap().unwrap();
+        assert!(level(&tidy) >= 253);
+        // JFIF: satuan dpi, lalu ketajamannya, supaya aplikasi lain tahu ukuran aslinya
+        assert!([&p, &tidy].iter().all(|p| p.jpeg[13..16] == [1, 0, 150]));
         // pindai biasa: hanya pita yang dibuang, byte JPEG dibiarkan
         let p = finish(page.clone(), &Setup { gray: false, ..SETUP }, (true, true)).unwrap();
         assert_eq!((p.edge, p.found), (Some([0, 0, 1275, 1743]), false));
@@ -760,7 +1043,7 @@ mod tests {
     #[test]
     fn auto_abu_abu_meminta_warna_seluruh_kaca() {
         let (s, log) = fake(201, false);
-        let p = s.page(&Setup { w: 100.0, h: 100.0, auto: true, ..SETUP }, &AtomicBool::new(false)).unwrap().unwrap();
+        let p = s.page(&Setup { w: 100.0, h: 100.0, auto: true, ..SETUP }, &AtomicBool::new(false), &mut |_| ()).unwrap().unwrap();
         assert!(p.gray && !p.found);
         let log = log.lock().unwrap();
         assert!(log[1].contains("<scan:ColorMode>RGB24</scan:ColorMode>"));
@@ -894,7 +1177,7 @@ mod tests {
         let s = Scanner { host: std::env::var("FITPRINT_HOST").expect("isi FITPRINT_HOST") };
         let start = Instant::now();
         let dpi = std::env::var("FITPRINT_DPI").map_or(150, |d| d.parse().unwrap());
-        let p = s.page(&Setup { w: 210.0, h: 297.0, gray: true, dpi, auto: true }, &AtomicBool::new(false)).unwrap().unwrap();
+        let p = s.page(&Setup { w: 210.0, h: 297.0, gray: true, dpi, auto: true }, &AtomicBool::new(false), &mut |_| ()).unwrap().unwrap();
         let took = start.elapsed();
         let path = std::env::temp_dir().join("fitprint_pindai_asli.pdf");
         std::fs::write(&path, pdf(std::slice::from_ref(&p), &[])).unwrap();

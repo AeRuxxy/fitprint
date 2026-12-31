@@ -346,6 +346,7 @@ impl App {
         self.error = None;
         let v = if self.mode == Mode::Copy { &mut self.copy } else { &mut self.scan };
         let cancel = worker::scan(self.host.clone(), v.setup(), self.out.clone());
+        v.live = None;
         v.busy = Some(Busy { cancel, replace, stay: false, auto: v.setup().auto });
     }
 
@@ -590,6 +591,10 @@ impl App {
                         j.no_paper = Some(n);
                     }
                 }
+                Msg::Live(l) => {
+                    let v = if self.copy.busy.is_some() { &mut self.copy } else { &mut self.scan };
+                    v.show_live(ctx, l);
+                }
                 Msg::Scanned(r) => {
                     self.asked = Instant::now();
                     let v = if self.copy.busy.is_some() { &mut self.copy } else { &mut self.scan };
@@ -720,7 +725,7 @@ impl App {
             ui.add_space(8.0);
             let title = match self.mode {
                 Mode::Copy => tr("Photocopy", "Fotokopi"),
-                Mode::Scan => tr("Scan to PDF", "Pindai ke PDF"),
+                Mode::Scan => tr("Scan", "Pindai"),
                 _ => tr("Print a file", "Cetak berkas"),
             };
             label(ui, title, semi(20.0), pl.text);
@@ -940,8 +945,8 @@ impl App {
             if tile(ui, vec2(half, high), tr("Print a file", "Cetak berkas"), tr("PDF, PNG or JPG on any paper size your printer supports", "PDF, PNG, atau JPG ke semua ukuran kertas printer"), pl.text2, print_art).clicked() {
                 self.go(Mode::Print);
             }
-            let (sub, ink) = unsaved.as_deref().map_or((tr("Turn paper on the scanner glass into one PDF", "Kertas di kaca scanner menjadi satu berkas PDF"), pl.text2), |t| (t, pl.warn_ink));
-            if tile(ui, vec2(half, high), tr("Scan to PDF", "Pindai ke PDF"), sub, ink, scan_art).clicked() {
+            let (sub, ink) = unsaved.as_deref().map_or((tr("Save paper or photos as PDF, JPG or PNG", "Simpan kertas atau foto jadi PDF, JPG, atau PNG"), pl.text2), |t| (t, pl.warn_ink));
+            if tile(ui, vec2(half, high), tr("Scan", "Pindai"), sub, ink, scan_art).clicked() {
                 self.go(Mode::Scan);
             }
         });
@@ -1633,6 +1638,18 @@ impl eframe::App for App {
                     _ => Some(tr("Printer not connected", "Printer belum terhubung")),
                 };
                 bottom_panel("pindai-bawah", pl).show(ui, |ui| v.bottom(ui, blocked, &mut self.error, &self.out));
+                // baris sendiri di atas tombol: pesan panjang tidak muat di sela tombol
+                if let Some(e) = self.error.clone() {
+                    let frame = Frame::new().fill(pl.panel).inner_margin(Margin::symmetric(16, 8));
+                    egui::Panel::bottom("pindai-pesan").frame(frame).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if button(ui, tr("Close", "Tutup"), 0.0, 36.0, Kind::Plain, true).clicked() {
+                                self.error = None;
+                            }
+                            ui.add(egui::Label::new(RichText::new(e).font(reg(14.0)).color(pl.err_ink)).wrap());
+                        });
+                    });
+                }
                 side_panel("pindai-atur", pl).show(ui, |ui| {
                     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                         ui.set_max_width(CARD);
@@ -2038,7 +2055,7 @@ mod tests {
 
     fn pindaian(gray: bool) -> crate::worker::Shot {
         let page = Page { jpeg: Default::default(), px: (2480, 3508), dpi: 300, gray, turn: 0, edge: None, whole: false, found: false };
-        crate::worker::Shot { raw: (page, image::RgbImage::new(1, 1)), clean: None }
+        crate::worker::Shot { raw: (page, image::RgbImage::new(1, 1)), clean: None, parts: vec![] }
     }
 
     #[test]

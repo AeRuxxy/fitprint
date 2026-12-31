@@ -7,7 +7,7 @@ use crate::{
     ocr,
     plan::{numbers, Layout, Sheet, Side},
     raster,
-    scan::{self, Page, Scanner, Setup},
+    scan::{self, Format, Live, Page, Scanner, Setup},
     winprint::{self, State},
 };
 use image::RgbImage;
@@ -49,6 +49,8 @@ pub enum Msg {
     /// Tray dilaporkan kosong sebelum mencetak; sudah berapa kali dicek
     NoPaper(usize),
     Finished(Result<bool, String>),
+    /// Gambar sementara selagi memindai
+    Live(Live),
     /// Ok(None) = dibatalkan
     Scanned(Result<Option<Shot>, String>),
     /// Halaman yang teksnya sedang dibaca, dari
@@ -64,6 +66,8 @@ pub type Shown = (Page, RgbImage);
 pub struct Shot {
     pub raw: Shown,
     pub clean: Option<Shown>,
+    /// Foto terpisah yang ditemukan di gambar apa adanya: x, y, lebar, tinggi (piksel)
+    pub parts: Vec<[u32; 4]>,
 }
 
 /// Dipanggil setelah pesan dikirim, supaya jendela menggambar ulang.
@@ -196,12 +200,13 @@ pub fn scan(host: String, setup: Setup, out: Out) -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
     thread::spawn(move || {
-        let r = Scanner { host }.page(&setup, &c).and_then(|p| {
+        let r = Scanner { host }.page(&setup, &c, &mut |l| out.send(Msg::Live(l))).and_then(|p| {
             p.map(|p| {
                 let look = p.preview()?;
                 // gagal merapikan bukan alasan membuang pindaiannya
                 let clean = clean::clean(&p).ok().flatten().and_then(|c| Some((c.preview().ok()?, c))).map(|(l, c)| (c, l));
-                Ok(Shot { raw: (p, look), clean })
+                let parts = if p.found { vec![] } else { scan::photos(&look, p.dpi.min(PREVIEW_DPI), p.px) };
+                Ok(Shot { raw: (p, look), clean, parts })
             })
             .transpose()
         });
@@ -227,9 +232,21 @@ pub fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
-/// Tulis PDF; `text` = kenali teksnya dulu supaya bisa dicari.
-pub fn save(path: PathBuf, name: String, pages: Vec<Page>, text: bool, out: Out) {
+/// Tulis satu PDF, atau satu gambar per halaman; `text` = kenali teksnya dulu supaya bisa dicari di PDF.
+pub fn save(paths: Vec<PathBuf>, name: String, pages: Vec<Page>, format: Format, text: bool, out: Out) {
+    let failed = |name: &str, e: String| tf!("Couldn't save {name}. Try another folder, or close the file if it's open. ({e})", "Gagal menyimpan {name}. Coba folder lain, atau tutup berkas itu kalau sedang dibuka. ({e})");
     thread::spawn(move || {
+        if format != Format::Pdf {
+            let r = paths.iter().zip(&pages).enumerate().try_for_each(|(i, (path, p))| {
+                let r = scan::picture(p, format == Format::Png).and_then(|b| replace(path, &b).map_err(|e| e.to_string()));
+                r.map_err(|e| {
+                    // yang baru dibuat dibuang lagi, supaya nama yang sama bisa dicoba ulang
+                    paths[..i].iter().for_each(|p| drop(std::fs::remove_file(p)));
+                    failed(&path.file_name().unwrap_or_default().to_string_lossy(), e)
+                })
+            });
+            return out.send(Msg::Saved(r.map(|()| (name, None))));
+        }
         let mut words = vec![];
         let mut found = text;
         for (i, p) in pages.iter().enumerate().filter(|_| text) {
@@ -240,7 +257,7 @@ pub fn save(path: PathBuf, name: String, pages: Vec<Page>, text: bool, out: Out)
                 vec![]
             }));
         }
-        let r = replace(&path, &scan::pdf(&pages, &words)).map_err(|e| tf!("Couldn't save {name}. Try another folder, or close the file if it's open. ({e})", "Gagal menyimpan {name}. Coba folder lain, atau tutup berkas itu kalau sedang dibuka. ({e})"));
+        let r = replace(&paths[0], &scan::pdf(&pages, &words)).map_err(|e| failed(&name, e.to_string()));
         out.send(Msg::Saved(r.map(|()| (name, text.then_some(found)))));
     });
 }
@@ -720,7 +737,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fitprint_simpan_{}.pdf", std::process::id()));
         let (tx, rx) = channel();
         let out = Out(tx, Default::default());
-        save(path.clone(), "a.pdf".into(), vec![page.clone(), page.clone()], ocr::available(), out.clone());
+        save(vec![path.clone()], "a.pdf".into(), vec![page.clone(), page.clone()], Format::Pdf, ocr::available(), out.clone());
         let wait = |rx: &Receiver<Msg>| loop {
             if let Msg::Saved(r) = rx.recv_timeout(Duration::from_secs(30)).unwrap() {
                 break r;
@@ -730,8 +747,23 @@ mod tests {
         assert_eq!(Stack::open(&[Source::File(path.clone())], true).unwrap().files()[0].0.len(), 2);
         let _ = std::fs::remove_file(&path);
         // folder yang tidak ada: pesannya sampai, bukan diam
-        save(path.join("x.pdf"), "x.pdf".into(), vec![page], false, out);
+        save(vec![path.join("x.pdf")], "x.pdf".into(), vec![page.clone()], Format::Pdf, false, out.clone());
         assert!(wait(&rx).is_err());
+        // satu gambar per halaman
+        let files: Vec<PathBuf> = (1..=2).map(|i| path.with_extension(format!("{i}.png"))).collect();
+        save(files.clone(), "dua".into(), vec![page.clone(), page.clone()], Format::Png, true, out.clone());
+        assert_eq!(wait(&rx), Ok(("dua".into(), None)));
+        for f in &files {
+            assert_eq!(image::image_dimensions(f).unwrap(), (200, 300));
+            let _ = std::fs::remove_file(f);
+        }
+        // berkas kedua gagal (namanya dipakai folder): yang pertama tidak tertinggal
+        std::fs::create_dir(&files[1]).unwrap();
+        save(files.clone(), "dua".into(), vec![page.clone(), page.clone()], Format::Png, false, out.clone());
+        assert!(wait(&rx).is_err() && !files[0].exists());
+        std::fs::remove_dir(&files[1]).unwrap();
+        save(vec![path.join("x.jpg")], "x.jpg".into(), vec![page], Format::Jpg, false, out);
+        assert!(wait(&rx).unwrap_err().contains("x.jpg"));
     }
 
     #[test]

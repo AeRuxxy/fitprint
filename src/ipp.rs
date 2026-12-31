@@ -226,8 +226,9 @@ pub(crate) struct Request<'a> {
 
 /// HTTP ditulis sendiri karena printer HP DeskJet 2900 tidak menjawab kalau nama header huruf kecil,
 /// sedangkan pustaka HTTP Rust selalu mengirim huruf kecil.
-pub(crate) fn http(q: &Request, limit: Option<Duration>) -> io::Result<Reply> {
-    talk(dial(q.host, q.port, limit)?, q)
+/// `seen` menerima isi jawaban sepotong-sepotong begitu datang.
+pub(crate) fn http(q: &Request, limit: Option<Duration>, seen: &mut dyn FnMut(&[u8])) -> io::Result<Reply> {
+    talk(dial(q.host, q.port, limit)?, q, seen)
 }
 
 fn dial(host: &str, port: u16, limit: Option<Duration>) -> io::Result<TcpStream> {
@@ -277,7 +278,7 @@ impl Write for Stoppable<'_> {
     }
 }
 
-fn talk(mut s: impl Read + Write, q: &Request) -> io::Result<Reply> {
+fn talk(mut s: impl Read + Write, q: &Request, seen: &mut dyn FnMut(&[u8])) -> io::Result<Reply> {
     let Request { host, port, method, path, kind, body, tail, max } = *q;
     write!(s, "{method} {path} HTTP/1.1\r\nHost: {}:{port}\r\n", in_url(host))?;
     if let Some(kind) = kind {
@@ -286,7 +287,7 @@ fn talk(mut s: impl Read + Write, q: &Request) -> io::Result<Reply> {
     s.write_all(b"\r\n")?;
     s.write_all(body)?;
     s.write_all(tail)?;
-    response(BufReader::new(s), max)
+    response(BufReader::new(s), max, seen)
 }
 
 fn ok(r: Reply) -> io::Result<Vec<u8>> {
@@ -296,7 +297,26 @@ fn ok(r: Reply) -> io::Result<Vec<u8>> {
     Ok(r.body)
 }
 
-fn response(mut r: impl BufRead, max: u64) -> io::Result<Reply> {
+/// Baca sampai `n` byte ke `out`, dan perlihatkan tiap potongannya.
+fn fill(r: &mut impl BufRead, mut n: u64, out: &mut Vec<u8>, seen: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+    while n > 0 {
+        let b = match r.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            b => b?,
+        };
+        let k = (b.len() as u64).min(n) as usize;
+        if k == 0 {
+            break;
+        }
+        out.extend_from_slice(&b[..k]);
+        seen(&b[..k]);
+        r.consume(k);
+        n -= k as u64;
+    }
+    Ok(())
+}
+
+fn response(mut r: impl BufRead, max: u64, seen: &mut dyn FnMut(&[u8])) -> io::Result<Reply> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, tr("bad HTTP reply", "jawaban HTTP rusak"));
     let line = |r: &mut dyn BufRead| -> io::Result<String> {
         let mut b = vec![];
@@ -331,7 +351,7 @@ fn response(mut r: impl BufRead, max: u64) -> io::Result<Reply> {
             return Ok(Reply { status, location, body: out });
         }
         if !chunked {
-            r.take(len.unwrap_or(max).min(max)).read_to_end(&mut out)?;
+            fill(&mut r, len.unwrap_or(max).min(max), &mut out, seen)?;
             return if len.is_none_or(|l| l == out.len() as u64) { Ok(Reply { status, location, body: out }) } else { Err(bad()) };
         }
         loop {
@@ -343,7 +363,7 @@ fn response(mut r: impl BufRead, max: u64) -> io::Result<Reply> {
                 return Err(bad());
             }
             let before = out.len() as u64;
-            r.by_ref().take(n).read_to_end(&mut out)?;
+            fill(&mut r, n, &mut out, seen)?;
             if out.len() as u64 != before + n || !line(&mut r)?.is_empty() {
                 return Err(bad());
             }
@@ -381,7 +401,7 @@ impl Printer {
 
     fn send_with(&self, s: io::Result<impl Read + Write>, body: &[u8], tail: &[u8]) -> Res<Vec<(String, Val)>> {
         let q = Request { host: &self.host, port: 631, method: "POST", path: "/ipp/print", kind: Some("application/ipp"), body, tail, max: 8 << 20 };
-        let raw = s.and_then(|s| talk(s, &q)).and_then(ok).map_err(|e| tf!("The printer at {} isn't responding. Check that it is on, has paper, and is on the same Wi-Fi. If it still doesn't answer, turn it off and on. ({e})", "Printer di {} tidak menjawab. Pastikan menyala, ada kertasnya, dan satu Wi-Fi. Kalau tetap tidak menjawab, matikan lalu nyalakan lagi. ({e})"; self.host))?;
+        let raw = s.and_then(|s| talk(s, &q, &mut |_| ())).and_then(ok).map_err(|e| tf!("The printer at {} isn't responding. Check that it is on, has paper, and is on the same Wi-Fi. If it still doesn't answer, turn it off and on. ({e})", "Printer di {} tidak menjawab. Pastikan menyala, ada kertasnya, dan satu Wi-Fi. Kalau tetap tidak menjawab, matikan lalu nyalakan lagi. ({e})"; self.host))?;
         let (st, a) = parse(&raw)?;
         match st {
             0..=0xff => Ok(a),
@@ -582,14 +602,14 @@ mod tests {
 
     #[test]
     fn jawaban_http() {
-        let baca = |b: &[u8]| response(b, 8 << 20).and_then(ok);
+        let baca = |b: &[u8]| response(b, 8 << 20, &mut |_| ()).and_then(ok);
         let utuh = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n";
         assert_eq!(baca(&utuh[..]).unwrap(), b"abcde");
         assert_eq!(baca(&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"[..]).unwrap(), b"hi");
         for s in ["", "HTTP/1.1 404 X\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffff\r\n"] {
             assert!(baca(s.as_bytes()).is_err(), "{s}");
         }
-        let r = response(&b"HTTP/1.1 201 Created\r\nLocation: http://x/eSCL/ScanJobs/Ab\r\nContent-Length: 0\r\n\r\n"[..], 8).unwrap();
+        let r = response(&b"HTTP/1.1 201 Created\r\nLocation: http://x/eSCL/ScanJobs/Ab\r\nContent-Length: 0\r\n\r\n"[..], 8, &mut |_| ()).unwrap();
         assert_eq!((r.status, r.location.as_deref()), (201, Some("http://x/eSCL/ScanJobs/Ab")));
     }
 
